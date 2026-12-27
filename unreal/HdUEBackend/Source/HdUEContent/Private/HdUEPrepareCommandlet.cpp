@@ -15,6 +15,8 @@
 #include "Materials/MaterialExpressionAdd.h"
 #include "Materials/MaterialExpressionSubtract.h"
 #include "Materials/MaterialExpressionDivide.h"
+#include "Materials/MaterialExpressionMax.h"
+#include "Materials/MaterialExpressionSaturate.h"
 #include "Materials/MaterialExpressionConstant3Vector.h"
 #include "Materials/MaterialExpressionPathTracingQualitySwitch.h"
 #include "Materials/MaterialExpressionSubstrate.h"
@@ -38,10 +40,12 @@ UMaterial* CreatePBR(const TCHAR* Name, FLinearColor Color, float Metal, float R
     UPackage* Package = CreatePackage(*Path);
     auto* Material = LoadObject<UMaterial>(nullptr, *(Path + TEXT(".") + Name), nullptr, LOAD_NoWarn);
     // Rebuild content prepared before the current graph.
-    bool Current = false;
-    if (Material) for (const auto& Expression : Material->GetExpressionCollection().Expressions)
-        if (const auto* Vector = Cast<UMaterialExpressionVectorParameter>(Expression)) Current |= Vector->ParameterName == TEXT("EmissiveColor");
-    if (Material && Current && bool(Material->TwoSided) == DoubleSided && Material->HasSubstrateFrontMaterialConnected() &&
+    bool Emits = false, KeepsSpecular = !Translucent;
+    if (Material) for (const auto& Expression : Material->GetExpressionCollection().Expressions) {
+        if (const auto* Vector = Cast<UMaterialExpressionVectorParameter>(Expression)) Emits |= Vector->ParameterName == TEXT("EmissiveColor");
+        KeepsSpecular |= Cast<UMaterialExpressionSaturate>(Expression) != nullptr;
+    }
+    if (Material && Emits && KeepsSpecular && bool(Material->TwoSided) == DoubleSided && Material->HasSubstrateFrontMaterialConnected() &&
         (!Translucent || Material->GetBlendMode() == BLEND_TranslucentGreyTransmittance)) return Material;
     if (!Material) Material = NewObject<UMaterial>(Package, Name, RF_Public | RF_Standalone);
     Material->PreEditChange(nullptr);
@@ -86,6 +90,18 @@ UMaterial* CreatePBR(const TCHAR* Name, FLinearColor Color, float Metal, float R
         Opacity->ParameterName = TEXT("Opacity"); Opacity->DefaultValue = 1.f;
         auto* Weight = NewObject<UMaterialExpressionSubstrateWeight>(Material);
         Weight->A.Connect(0, Slab); Weight->Weight.Connect(0, Opacity);
+        // UsdPreviewSurface's default "transparent" opacity mode does not fade
+        // the specular lobe, but coverage does. Divide F0 by coverage to cancel
+        // it. The floor keeps fully transparent surfaces invisible.
+        auto* Floor = NewObject<UMaterialExpressionMax>(Material);
+        Floor->A.Connect(0, Opacity); Floor->ConstB = .02f;
+        auto* Specular = NewObject<UMaterialExpressionDivide>(Material);
+        Specular->A.Connect(1, Conversion); Specular->B.Connect(0, Floor);
+        auto* Limit = NewObject<UMaterialExpressionSaturate>(Material);
+        Limit->Input.Connect(0, Specular);
+        Slab->F0.Connect(0, Limit);
+        for (UMaterialExpression* Expression : TArray<UMaterialExpression*>{Floor, Specular, Limit})
+            Material->GetExpressionCollection().AddExpression(Expression);
         Material->GetExpressionCollection().AddExpression(Opacity);
         Material->GetExpressionCollection().AddExpression(Weight);
         Data->FrontMaterial.Connect(0, Weight);

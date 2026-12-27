@@ -263,7 +263,7 @@ Generic materials follow the mesh `doubleSided` attribute, which defaults to fal
 
 ## Opacity and glass
 
-Generic `displayOpacity` maps to Substrate coverage. Constant values and identical values across another domain are supported; varying values are reduced with a warning. Opaque and translucent parents are selected accordingly. The project enables rect lights and shadowed local lights on translucent surfaces, which UE disables by default; existing content must be cooked again for this to take effect.
+Generic opacity (`displayOpacity` and `UsdPreviewSurface`) maps to Substrate coverage. Specular F0 is divided by coverage so that reflections keep their strength, approximating the default `transparent` opacity mode; `opacityMode = presence` is not distinguished. Constant values and identical values across another domain are supported; varying values are reduced with a warning. Opaque and translucent parents are selected accordingly. The project enables rect lights and shadowed local lights on translucent surfaces, which UE disables by default; existing content must be cooked again for this to take effect.
 
 Optical glass uses a local profile that selects meshes and supplies IOR, roughness, attenuation color/distance, thickness, and coverage. Optical properties are not inferred from display opacity. Real-time refraction uses a thickness approximation; Path Tracer follows geometry and absorption. Profiles and scene-specific generators stay local and ignored.
 
