@@ -4,6 +4,9 @@
     "LibraryPath": "@HDUE_PLUGIN_LIBRARY@", "ResourcePath": "resources",
     "Info": { "Types": { "@HDUE_PLUGIN_TYPE@": {
       "bases": ["HdRendererPlugin"], "displayName": "Unreal Engine (hdUE)", "priority": 0
+    }, "HdUESceneIndexPlugin": {
+      "bases": ["HdSceneIndexPlugin"], "loadWithRenderer": "Unreal Engine (hdUE)",
+      "displayName": "hdUE curves and implicit surfaces", "priority": 0
     } } }
   }]
 }

@@ -277,6 +277,9 @@ void submit(HdUEState& state) {
         }
         extendedLights.push_back(light);
     };
+    const auto lightModel = state.setting<std::string>("lightModel", "hdue");
+    if (lightModel != "hdue" && lightModel != "karma") throw std::runtime_error("lightModel must be hdue or karma");
+    const bool karmaLights = lightModel == "karma";
     for (const auto& id : state.dirtyLights) {
         const auto& data = state.lights.at(id);
         HdueLightDesc desc{}; desc.id = data.id.c_str(); desc.type = data.type;
@@ -293,6 +296,17 @@ void submit(HdUEState& state) {
         const double heightScale=data.transform.TransformDir(GfVec3d(0,1,0)).GetLength();
         desc.width_cm = float(data.width * widthScale * state.setting<double>("metersPerUnit", 0.01) * 100);
         desc.height_cm = float(data.height * heightScale * state.setting<double>("metersPerUnit", 0.01) * 100);
+        if (karmaLights && !data.viewer) {
+            // Measured against Karma with tests/light_match.py.
+            const float peak = std::max({desc.color[0], desc.color[1], desc.color[2], 1.f});
+            for (float& c : desc.color) c /= peak;      // Unreal clamps light colors at 1
+            desc.intensity *= peak;
+            if (data.type == HDUE_DISTANT_LIGHT && !(data.flags & HDUE_LIGHT_NORMALIZE) && data.angle > 0)
+                desc.intensity *= float(2 * M_PI * (1 - std::cos(data.angle * M_PI / 360)));
+            else if (data.type == HDUE_RECT_LIGHT) desc.intensity *= .51f;
+            else if (data.type == HDUE_DISK_LIGHT) desc.intensity *= .67f;
+            else if (data.type == HDUE_CYLINDER_LIGHT && data.length > 0) desc.intensity *= float(2 * data.length / (2 * data.length + M_PI * data.width));
+        }
         lights.push_back(desc);
         extend(desc,&data);
         if (TfGetenvBool("HDUE_TRACE_SCENE", false)) TF_STATUS("hdUE light %s intensity=%g rgb=(%g,%g,%g)", desc.id, desc.intensity, desc.color[0], desc.color[1], desc.color[2]);
@@ -630,7 +644,11 @@ HdUERenderDelegate::~HdUERenderDelegate() {
     HdUEUnregisterViewport(this);
 #endif
 }
-const TfTokenVector& HdUERenderDelegate::GetSupportedRprimTypes() const { static TfTokenVector t{HdPrimTypeTokens->mesh}; return t; }
+const TfTokenVector& HdUERenderDelegate::GetSupportedRprimTypes() const {
+    // Everything but the mesh becomes one in shapes.cpp.
+    static TfTokenVector t{HdPrimTypeTokens->mesh, HdPrimTypeTokens->basisCurves, HdPrimTypeTokens->capsule, HdPrimTypeTokens->cone,
+        HdPrimTypeTokens->cube, HdPrimTypeTokens->cylinder, HdPrimTypeTokens->plane, HdPrimTypeTokens->sphere}; return t;
+}
 const TfTokenVector& HdUERenderDelegate::GetSupportedSprimTypes() const { static TfTokenVector t{HdPrimTypeTokens->camera, HdPrimTypeTokens->material,
     HdPrimTypeTokens->distantLight, HdPrimTypeTokens->sphereLight, HdPrimTypeTokens->rectLight,
     HdPrimTypeTokens->domeLight,HdPrimTypeTokens->diskLight,HdPrimTypeTokens->cylinderLight}; return t; }
@@ -717,7 +735,7 @@ void HdUERenderDelegate::SetRenderSetting(const TfToken& key, const VtValue& val
         for (const auto& [id, light] : state_->lights) if (light.viewer) state_->dirtyLights.insert(id);
         ++state_->revision;
     }
-    if (key == TfToken("sceneLightsEnabled") || key==TfToken("domeResolution")) {
+    if (key == TfToken("sceneLightsEnabled") || key == TfToken("lightModel") || key==TfToken("domeResolution")) {
         for (const auto& [id, light] : state_->lights) if (!light.viewer) state_->dirtyLights.insert(id);
         ++state_->revision;
     }

@@ -10,6 +10,7 @@
 #include "pxr/imaging/hd/renderPassState.h"
 #include "pxr/imaging/hd/renderBuffer.h"
 #include "pxr/imaging/hd/camera.h"
+#include "pxr/imaging/hd/pluginRenderDelegateUniqueHandle.h"
 #include "pxr/imaging/hd/rendererPlugin.h"
 #include "pxr/imaging/hd/rendererPluginRegistry.h"
 #include "pxr/imaging/hd/tokens.h"
@@ -207,10 +208,10 @@ void cycle(HdRendererPlugin* plugin, const Options& options, uint32_t cycleIndex
     settings[TfToken("nativeMeshAssets")] = VtValue(options.meshes);
     if (!options.materials.empty()) settings[TfToken("nativeMaterialAssets")] = VtValue(options.materials);
     settings[TfToken("timeSeconds")] = VtValue(options.time / stage->GetTimeCodesPerSecond());
-    auto* raw = plugin->CreateRenderDelegate(settings);
+    // CreateDelegate also names the renderer, which selects its scene indices.
+    auto delegate = plugin->CreateDelegate(settings);
+    auto* raw = delegate.Get();
     check(raw != nullptr, "Cannot create hdUE delegate");
-    const auto destroy = [plugin](HdRenderDelegate* p) { plugin->DeleteRenderDelegate(p); };
-    std::unique_ptr<HdRenderDelegate, decltype(destroy)> delegate(raw, destroy);
     std::unique_ptr<HdRenderIndex> index(HdRenderIndex::New(raw, {}));
     check(bool(index), "Cannot create Hydra render index");
     {
@@ -362,7 +363,7 @@ void cycle(HdRendererPlugin* plugin, const Options& options, uint32_t cycleIndex
         tasks.clear(); task.reset(); pass.reset(); state.reset();
     }
     index.reset();
-    delegate.reset(); // Session is destroyed; process-owned UE continues ticking.
+    delegate = nullptr; // Session is destroyed; process-owned UE continues ticking.
     backend->require(backend->api().tick(), "tick after delegate destruction");
 }
 }
