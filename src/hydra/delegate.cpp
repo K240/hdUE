@@ -64,6 +64,9 @@ void submit(HdUEState& state) {
     std::vector<const char*> removed;
     // Sync has joined before Execute. The lock also protects stats/settings access.
     std::lock_guard lock(state.mutex);
+    state.timings.sync = state.syncStart == HdUEState::Clock::time_point{} ? 0 : HdUEState::milliseconds(state.syncStart);
+    state.syncStart = {};
+    const auto convertStart = HdUEState::Clock::now();
     const auto effects=state.setting<VtDictionary>("surfaceEffects",{});
     std::vector<HdueWetBinding> wet;
     std::vector<std::string> wetAssets, wetPreviews;
@@ -233,6 +236,8 @@ void submit(HdUEState& state) {
     } else if (state.autoLightActive) {
         removed.push_back(AutoKey); removed.push_back(AutoFill);
     }
+    state.timings.convert = HdUEState::milliseconds(convertStart);
+    const auto applyStart = HdUEState::Clock::now();
     HdueSceneBatch batch{};
     batch.struct_size = sizeof(batch); batch.reset_scene = state.firstBatch;
     batch.meshes = meshes.data(); batch.mesh_count = uint32_t(meshes.size());
@@ -322,6 +327,8 @@ void submit(HdUEState& state) {
     ++state.sceneSubmissions;
     state.dirtyMeshes.clear(); state.dirtyMaterials.clear(); state.dirtyLights.clear(); state.removed.clear();
     state.submittedRevision = state.revision; state.firstBatch = false;
+    state.timings.apply = HdUEState::milliseconds(applyStart);
+    state.submitEnd = HdUEState::Clock::now();
 }
 class Pass final : public HdRenderPass {
     std::shared_ptr<HdUEState> state_;
@@ -478,6 +485,7 @@ public:
                 }
                 s.backend->require(requested, "request_render");
                 s.generation=request.generation;
+                s.timings.wait=changed?HdUEState::milliseconds(s.submitEnd):0;
                 s.requestCpuMsTotal += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - requestStart).count();
                 view_ = view; projection_ = projection; settingsVersion_ = settingsVersion;
                 s.submittedRequestSettingsRevision=settingsVersion;
@@ -680,6 +688,8 @@ VtDictionary HdUERenderDelegate::GetRenderStats() const {
         {"meshes", VtValue(int(state_->meshes.size()))}, {"materials", VtValue(int(state_->materials.size()))}, {"lights", VtValue(int(state_->lights.size()))},
         {"sceneLights", VtValue(sceneLights)}, {"viewerLights", VtValue(state_->viewerLights)}, {"autoLightActive", VtValue(state_->autoLightActive)},
         {"triangles", VtValue(triangles)}, {"frameId", VtValue(state_->lastFrame.frame_id)}, {"completedSamples", VtValue(int(state_->lastFrame.completed_samples))},
+        {"timeSyncMs", VtValue(state_->timings.sync)}, {"timeConvertMs", VtValue(state_->timings.convert)},
+        {"timeApplyMs", VtValue(state_->timings.apply)}, {"timeWaitMs", VtValue(state_->timings.wait)},
         {"requestToFrameMs", VtValue(state_->lastFrame.request_to_frame_ms)}, {"readbackMs", VtValue(state_->lastFrame.readback_ms)} };
 }
 bool HdUERenderDelegate::InvokeCommand(const TfToken& command, const HdCommandArgs& args) {

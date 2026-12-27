@@ -7,6 +7,7 @@
 #include "pxr/base/gf/matrix4d.h"
 #include "pxr/base/gf/vec2f.h"
 #include "pxr/base/gf/vec3f.h"
+#include <chrono>
 #include <map>
 #include <set>
 #include <mutex>
@@ -46,7 +47,16 @@ struct HdUELightData {
     uint32_t flags=HDUE_LIGHT_SHADOWS|HDUE_LIGHT_BACKGROUND|HDUE_LIGHT_MEGALIGHTS,textureFormat=HDUE_ENVIRONMENT_AUTOMATIC;
     bool visible = true, viewer = false;
 };
+// Wall-clock milliseconds of the latest scene submission and render, by stage.
+struct HdUETimings {
+    double sync = 0, convert = 0, apply = 0, wait = 0;
+};
 struct HdUEState : HdRenderParam {
+    using Clock = std::chrono::steady_clock;
+    HdUETimings timings;
+    Clock::time_point syncStart{}, submitEnd{};
+    static double milliseconds(Clock::time_point from) { return std::chrono::duration<double, std::milli>(Clock::now() - from).count(); }
+    void syncing() { std::lock_guard lock(mutex); if (syncStart == Clock::time_point{}) syncStart = Clock::now(); }
     std::mutex mutex;
     std::map<std::string, HdUEMeshData> meshes;
     std::map<std::string, HdUEMaterialData> materials;

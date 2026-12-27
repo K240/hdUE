@@ -62,6 +62,7 @@ public:
     HdDirtyBits GetInitialDirtyBitsMask() const override { return HdChangeTracker::AllDirty; }
     void Sync(HdSceneDelegate* delegate, HdRenderParam* param, HdDirtyBits* bits, const TfToken&) override {
         auto* state = static_cast<HdUEState*>(param);
+        state->syncing();
         HdUEMeshData mesh;
         mesh.id = GetId().GetString();
         mesh.sourceId = mesh.id;
@@ -208,6 +209,7 @@ public:
     explicit Material(const SdfPath& id) : HdMaterial(id) {}
     HdDirtyBits GetInitialDirtyBitsMask() const override { return AllDirty; }
     void Sync(HdSceneDelegate* delegate, HdRenderParam* param, HdDirtyBits* bits) override {
+        static_cast<HdUEState*>(param)->syncing();
         HdUEMaterialData data; data.id = GetId().GetString();
         const auto resource = delegate->GetMaterialResource(GetId());
         HdMaterialNetwork2 network;
@@ -252,6 +254,7 @@ public:
     Light(const SdfPath& id, uint32_t type) : HdLight(id), type_(type) {}
     HdDirtyBits GetInitialDirtyBitsMask() const override { return AllDirty; }
     void Sync(HdSceneDelegate* delegate, HdRenderParam* param, HdDirtyBits* bits) override {
+        static_cast<HdUEState*>(param)->syncing();
         HdUELightData data; data.id = GetId().GetString(); data.type = type_;
         data.transform = delegate->GetTransform(GetId()); data.visible = delegate->GetVisible(GetId());
         const auto get = [&](const char* name) { return delegate->GetLightParamValue(GetId(), TfToken(name)); };

@@ -148,6 +148,8 @@ class Host:
                                 if self.material_error:
                                     hou.ui.setStatusMessage('hdUE: material preparation is valid; rendering resumed.')
                                 self.material_error=None
+                                # Measure the interval from the end of a scan.
+                                self.last_materials=time.monotonic()
                             except (ValueError,OSError,hou.Error) as error:
                                 self.material_problem(str(error),state['session'])
                         options=(state['session'],node.evalParm('hdue_mode')=='pathtraced',node.evalParm('hdue_samples'),
