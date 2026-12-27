@@ -186,6 +186,8 @@ Color and real UE depth share a frame ID and generation. Solaris receives linear
 
 ### Settings and files
 
+[Rendering a Karma scene with hdUE](docs/karma-workflow.md) collects what to know about light units, materials, sequences, and what to leave to Karma.
+
 `hdue_houdini.settings_node()` takes camera and resolution from the render settings upstream, such as Karma's. Its **Light units** select `karma`, measured against Karma with `tests/light_match.py`, or `hdUE (legacy)`, the units of earlier versions. New nodes use Karma's; saved nodes, and files opened with `Launch-Houdini.ps1 -InputUsd` unless `-LightModel karma` is given, keep the earlier ones.
 
 `Render-Husk.ps1` writes pictures without a Houdini window, with Karma light units unless `-LightModel hdue` is given:
