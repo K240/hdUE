@@ -37,6 +37,12 @@ Backend::Backend(const std::filesystem::path& dll) {
             candidate.struct_size == sizeof(candidate) && candidate.abi_version == HDUE_PREVIEW_ABI_VERSION &&
             candidate.describe && candidate.configure_textures && candidate.get_texture_status) previewApi_ = candidate;
     }
+    const auto view = reinterpret_cast<HdueGetViewApiFn>(GetProcAddress(static_cast<HMODULE>(module_), "hdue_get_view_api"));
+    if (view) {
+        HdueViewApi candidate{};
+        if (view(HDUE_VIEW_ABI_VERSION, sizeof(candidate), &candidate) == HDUE_OK &&
+            candidate.struct_size == sizeof(candidate) && candidate.abi_version == HDUE_VIEW_ABI_VERSION && candidate.configure) viewApi_ = candidate;
+    }
     const auto geometry = reinterpret_cast<HdueGetGeometryApiFn>(GetProcAddress(static_cast<HMODULE>(module_), "hdue_get_geometry_api"));
     if (geometry) {
         HdueGeometryApi candidate{};

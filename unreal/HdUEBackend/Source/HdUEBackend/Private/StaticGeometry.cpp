@@ -90,7 +90,8 @@ UStaticMesh* HdUECreateStaticMesh(const FHdueStaticGeometry& Geometry, uint64& O
     if (Indices.IsEmpty()) return nullptr;
     auto* Mesh = NewObject<UStaticMesh>(GetTransientPackage(), NAME_None, RF_Transient);
     Mesh->NeverStream = true; Mesh->bSupportRayTracing = true;
-    Mesh->GetStaticMaterials().Add(FStaticMaterial());
+    FStaticMaterial Slot; Slot.UVChannelData = FMeshUVChannelInfo(1.f);   // texture streaming asks for it
+    Mesh->GetStaticMaterials().Add(Slot);
     Mesh->SetRenderData(MakeUnique<FStaticMeshRenderData>());
     auto* Data = Mesh->GetRenderData();
     Data->AllocateLODResources(1);

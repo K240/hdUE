@@ -1,5 +1,6 @@
 #include "CoreMinimal.h"
 #if !WITH_EDITOR
+#include "hdue/view_api.h"
 #include "hdue/bridge.h"
 #include "hdue/lighting_api.h"
 #include "Lighting.h"
@@ -60,7 +61,7 @@ struct FReadbackJob {
     HdueRenderRequest Request{};
     double RequestedAt = 0;
     bool Preparing = false;
-    bool DepthEnabled = false;
+    bool DepthEnabled = false, CoverageAlpha = false;
     TAtomic<bool> DepthQueued{false};
     bool MegaLightsActive=false;
     FTextureRHIRef Environment;
@@ -84,6 +85,7 @@ struct FSession {
     HdueFrameInfo Frame{};
     TArray<float> Pixels;
     TArray<float> DepthPixels;
+    TArray<float> Coverage;     // render thread, summed over the draws of a request
     bool DepthEnabled = false;
     HdueResidencyOptions ResidencyOptions{sizeof(HdueResidencyOptions), 0, 120.0};
     TSharedPtr<FHdueVirtualTextureResidency, ESPMode::ThreadSafe> Residency;
@@ -134,6 +136,7 @@ struct FRuntime {
     TSharedPtr<FSession, ESPMode::ThreadSafe> Session;
 };
 FRuntime Runtime;
+HdueViewOptions ViewOptions{sizeof(HdueViewOptions), 0, 1, 1, 1, 1, 20000, 1, 0, 0};
 IRendererModule& Renderer() { return FModuleManager::GetModuleChecked<IRendererModule>(TEXT("Renderer")); }
 
 HdueResult Fail(HdueResult Code, const TCHAR* Message) {
@@ -370,7 +373,13 @@ void Draw(const TSharedPtr<FSession, ESPMode::ThreadSafe>& Session) {
     View->FinalPostProcessSettings.DynamicGlobalIlluminationMethod = Request.lumen_enabled ? EDynamicGlobalIlluminationMethod::Lumen : EDynamicGlobalIlluminationMethod::None;
     View->FinalPostProcessSettings.ReflectionMethod = Request.lumen_enabled ? EReflectionMethod::Lumen : EReflectionMethod::None;
     View->FinalPostProcessSettings.PathTracingSamplesPerPixel = Request.samples_per_pixel;
-    View->FinalPostProcessSettings.PathTracingMaxBounces = Session->Scene->HasRefractiveMaterials() ? 16 : 8;
+    View->FinalPostProcessSettings.PathTracingMaxBounces = ViewOptions.path_tracing_bounces ? ViewOptions.path_tracing_bounces : Session->Scene->HasRefractiveMaterials() ? 16 : 8;
+    View->FinalPostProcessSettings.LumenFinalGatherQuality = ViewOptions.final_gather_quality;
+    View->FinalPostProcessSettings.LumenReflectionQuality = ViewOptions.reflection_quality;
+    View->FinalPostProcessSettings.LumenSceneLightingQuality = ViewOptions.scene_lighting_quality;
+    View->FinalPostProcessSettings.LumenSceneDetail = ViewOptions.scene_detail;
+    View->FinalPostProcessSettings.LumenMaxTraceDistance = ViewOptions.max_trace_distance_cm;
+    View->FinalPostProcessSettings.LumenMaxReflectionBounces = ViewOptions.max_reflection_bounces;
     View->FinalPostProcessSettings.LumenFrontLayerTranslucencyReflections = true;
     View->EndFinalPostprocessSettings(Options);
     View->FinalPostProcessSettings.bMegaLights=!PathTracing;
@@ -384,7 +393,8 @@ void Draw(const TSharedPtr<FSession, ESPMode::ThreadSafe>& Session) {
     Job->Request = Request;
     Job->RequestedAt = Session->RequestedAt;
     Job->Preparing = Session->Preparing;
-    Job->DepthEnabled = Session->DepthEnabled;
+    Job->CoverageAlpha = ViewOptions.coverage_alpha != 0;
+    Job->DepthEnabled = Session->DepthEnabled || Job->CoverageAlpha;
     if(!PathTracing && Session->Scene->Lighting->BackgroundVisible()) {
         Job->Environment=Session->Scene->Lighting->EnvironmentTexture();
         Job->EnvironmentScale=Session->Scene->Lighting->EnvironmentScale();
@@ -423,6 +433,11 @@ void PollReadback(const TSharedPtr<FSession, ESPMode::ThreadSafe>& Session) {
             TArray<float> DepthPixels;
             if(Job->DepthEnabled) DepthPixels.SetNumUninitialized(int64(Width)*Height);
             Pixels.SetNumUninitialized(int64(Width) * Height * 4);
+            const bool Coverage = Job->CoverageAlpha && DepthData;
+            if (Coverage && (Job->DrawIndex <= 1 || Session->Coverage.Num() != int64(Width) * Height + 1)) {
+                Session->Coverage.Reset(); Session->Coverage.SetNumZeroed(int64(Width) * Height + 1);
+            }
+            const float Draws = Coverage ? ++Session->Coverage[int64(Width) * Height] : 1;
             for (uint32 Y = 0; Y < Height; ++Y) {
                 for (uint32 X = 0; X < Width; ++X) {
                     const auto& P = Data[uint64(Y) * Pitch + X];
@@ -432,6 +447,7 @@ void PollReadback(const TSharedPtr<FSession, ESPMode::ThreadSafe>& Session) {
                     if(DepthData) {
                         const float Z=DepthData[uint64(Y)*DepthPitch+X];
                         DepthPixels[uint64(Y)*Width+X]=Z>0.f && FMath::IsFinite(Z) ? Request.near_clip_cm/Z : 0.f;
+                        if (Coverage) { float& Sum = Session->Coverage[uint64(Y) * Width + X]; Sum += Z > 0.f ? 1 : 0; Pixels[Index + 3] = Sum / Draws; }
                     }
                 }
             }
@@ -796,6 +812,18 @@ extern "C" HDUE_EXPORT HdueResult HDUE_CALL hdue_get_geometry_api(uint32 Version
     if (!Api || Capacity < sizeof(*Api)) return HDUE_BUFFER_TOO_SMALL;
     if (Version != HDUE_GEOMETRY_ABI_VERSION) return HDUE_ABI_MISMATCH;
     *Api = {sizeof(*Api), HDUE_GEOMETRY_ABI_VERSION, DescribeGeometry, GeometryStatus}; return HDUE_OK;
+}
+HdueResult HDUE_CALL ConfigureView(const HdueViewOptions* Options) {
+    if (CheckOwner() != HDUE_OK) return HDUE_WRONG_THREAD;
+    if (!Options || Options->struct_size != sizeof(*Options) || Options->reserved) return HDUE_INVALID_ARGUMENT;
+    for (const float Value : {Options->final_gather_quality, Options->reflection_quality, Options->scene_lighting_quality, Options->scene_detail, Options->max_trace_distance_cm})
+        if (!FMath::IsFinite(Value) || Value <= 0) return HDUE_INVALID_ARGUMENT;
+    ViewOptions = *Options; return HDUE_OK;
+}
+extern "C" HDUE_EXPORT HdueResult HDUE_CALL hdue_get_view_api(uint32 Version, uint32 Capacity, HdueViewApi* Api) {
+    if (!Api || Capacity < sizeof(*Api)) return HDUE_BUFFER_TOO_SMALL;
+    if (Version != HDUE_VIEW_ABI_VERSION) return HDUE_ABI_MISMATCH;
+    *Api = {sizeof(*Api), HDUE_VIEW_ABI_VERSION, ConfigureView}; return HDUE_OK;
 }
 extern "C" HDUE_EXPORT HdueResult HDUE_CALL hdue_get_preview_api(uint32 Version, uint32 Capacity, HduePreviewApi* Api) {
     if (!Api || Capacity < sizeof(*Api)) return HDUE_BUFFER_TOO_SMALL;

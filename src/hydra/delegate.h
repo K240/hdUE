@@ -113,6 +113,9 @@ struct HdUEState : HdRenderParam {
         const auto it = settings.find(TfToken(key));
         return it != settings.end() && it->second.IsHolding<T>() ? it->second.UncheckedGet<T>() : fallback;
     }
+    // The lights of the group being rendered; everything while it is off.
+    bool lightFilterActive = false; std::vector<std::string> lightFilter;
+    bool lit(const std::string& id) const;
     // Textures as the backend was last told to load them.
     int textureResolution = -1; bool textureMipmaps = true;
     HdueTextureStatus textureStatus{sizeof(HdueTextureStatus)};

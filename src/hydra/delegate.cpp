@@ -1,7 +1,9 @@
+#include <thread>
 #include "delegate.h"
 #include "depth.h"
 #include "surface_settings.h"
 #include "instancer.h"
+#include "self_host.h"
 #include "pxr/imaging/hd/renderPass.h"
 #include "pxr/imaging/hd/renderIndex.h"
 #include "pxr/imaging/hd/rprim.h"
@@ -42,6 +44,15 @@ void HdUEState::erase(const std::string& id) {
 GfVec3d HdUEState::convert(const GfVec3d& p, bool direction) const {
     const double scale = direction ? 1 : setting<double>("metersPerUnit", 0.01) * 100;
     return (setting<std::string>("upAxis", "Y") == "Z" ? GfVec3d(p[0], -p[1], p[2]) : GfVec3d(-p[2], p[0], p[1])) * scale;
+}
+bool HdUEState::lit(const std::string& id) const {
+    if (!lightFilterActive) return true;
+    for (const auto& entry : lightFilter) {
+        if (id == entry || (id.size() > entry.size() && id.starts_with(entry) && (id[entry.size()] == '/' || entry == "/"))) return true;
+        // A name without a path means every light of that name.
+        if (!entry.starts_with("/") && id.size() > entry.size() && id.ends_with(entry) && id[id.size() - entry.size() - 1] == '/') return true;
+    }
+    return false;
 }
 namespace {
 constexpr const char* AutoKey = "hdUE:viewer:key";
@@ -283,7 +294,7 @@ void submit(HdUEState& state) {
     for (const auto& id : state.dirtyLights) {
         const auto& data = state.lights.at(id);
         HdueLightDesc desc{}; desc.id = data.id.c_str(); desc.type = data.type;
-        desc.visible = data.visible && (data.viewer || state.setting<bool>("sceneLightsEnabled", true));
+        desc.visible = data.visible && state.lit(data.id) && (data.viewer || state.setting<bool>("sceneLightsEnabled", true));
         const auto position = state.convert(data.transform.ExtractTranslation());
         const auto direction = state.convert(data.transform.TransformDir(GfVec3d(0, 0, -1)), true).GetNormalized();
         for (int c = 0; c < 3; ++c) { desc.position[c] = position[c]; desc.direction[c] = direction[c]; desc.color[c] = data.color[c]; }
@@ -448,39 +459,87 @@ class Pass final : public HdRenderPass {
     double centimetersPerUnit_ = 1;
     bool depthEnabled_ = false;
     bool converged_ = false;
+    // Light groups follow the color image: first the scene without lights
+    // (emission), then every group, from which that image is subtracted.
+    size_t stage_ = 0, groupCount_ = 0;
+    bool failed_ = false;       // only where this delegate runs Unreal itself
+    std::vector<float> emission_;
+    struct Group { std::string name; std::vector<std::string> lights; HdUERenderBuffer* buffer = nullptr; };
+    static std::vector<std::string> words(const std::string& text, char separator) {
+        std::vector<std::string> out(1);
+        for (const char c : text) if (c == separator) out.emplace_back(); else out.back() += c;
+        out.erase(std::remove(out.begin(), out.end(), std::string()), out.end()); return out;
+    }
+    static void filter(HdUEState& s, const Group* group) {
+        s.lightFilterActive = group != nullptr; s.lightFilter = group ? group->lights : std::vector<std::string>();
+        for (const auto& [id, light] : s.lights) s.dirtyLights.insert(id);
+        ++s.revision; submit(s);
+    }
+    static void configureView(HdUEState& s) {
+        const auto& api = s.backend->view_api(); if (!api.configure) return;
+        const auto number = [&](const char* key, double fallback) { return s.setting<double>(key, double(s.setting<float>(key, float(fallback)))); };
+        HdueViewOptions o{}; o.struct_size = sizeof(o); o.coverage_alpha = s.setting<bool>("transparentBackground", false);
+        o.final_gather_quality = float(number("finalGatherQuality", 1)); o.reflection_quality = float(number("reflectionQuality", 1));
+        o.scene_lighting_quality = float(number("sceneLightingQuality", 1)); o.scene_detail = float(number("sceneDetail", 1));
+        o.max_trace_distance_cm = float(number("maxTraceDistance", 200) * 100); o.max_reflection_bounces = uint32_t(std::clamp(s.setting<int>("maxReflectionBounces", 1), 1, 64));
+        o.path_tracing_bounces = uint32_t(std::clamp(s.setting<int>("pathTracingBounces", 0), 0, 64));
+        s.backend->require(api.configure(&o), "configure_view (Lumen quality values must be above zero)");
+    }
 public:
     Pass(HdRenderIndex* index, const HdRprimCollection& collection, std::shared_ptr<HdUEState> state)
         : HdRenderPass(index, collection), state_(std::move(state)) {}
     bool IsConverged() const override {
+        if (failed_) return true;
         if (const auto error=state_->setting<std::string>("wetValidationError", ""); !error.empty())
             return converged_ && state_->error==error;
         if (!state_->setting<bool>("materialGraphValid",true)) return true;
-        return converged_ && settingsVersion_==state_->requestSettingsRevision && state_->submittedRevision==state_->revision;
+        return converged_ && stage_ >= groupCount_ && !state_->lightFilterActive && settingsVersion_==state_->requestSettingsRevision && state_->submittedRevision==state_->revision;
     }
     void _Execute(const HdRenderPassStateSharedPtr& pass, const TfTokenVector&) override {
+        // husk pauses between its calls; many Unreal frames make one image.
+        const auto start = HdUEState::Clock::now();
+        while (step(pass) && !IsConverged() && HdUEState::milliseconds(start) < 1000) std::this_thread::yield();
+    }
+    // True where this delegate runs Unreal itself.
+    bool step(const HdRenderPassStateSharedPtr& pass) {
+        bool alone = false;
         try {
             auto& s = *state_;
+            alone = HdUESelfHostTick();
             if (const auto error=s.setting<std::string>("wetValidationError", ""); !error.empty()) {
                 // Preparation/undo must change the graph before rendering can
                 // resume. Stop Hydra's update loop, retaining the displayed AOV
                 // while keeping the invalid request out of completed-frame APIs.
-                s.error=error; s.lastFrame={}; converged_=true; return;
+                s.error=error; s.lastFrame={}; converged_=true; return alone;
             }
 #if defined(HDUE_HOUDINI)
             s.executeThread=GetCurrentThreadId();
 #endif
             // Keep the last valid AOV while a prepared material graph is
             // invalid. Dirty USD data stays queued until preparation/undo.
-            if (!s.setting<bool>("materialGraphValid", true)) { converged_ = true; return; }
+            if (!s.setting<bool>("materialGraphValid", true)) { converged_ = true; return alone; }
             HdUERenderBuffer* buffer = nullptr;
             HdUERenderBuffer* depth = nullptr;
+            std::vector<Group> groups;
+            const auto definitions = words(s.setting<std::string>("lightGroups", ""), ';');
             for (const auto& aov : pass->GetAovBindings()) {
                 auto* renderBuffer=aov.renderBuffer;
                 if (!renderBuffer && !aov.renderBufferId.IsEmpty())
                     renderBuffer=static_cast<HdRenderBuffer*>(GetRenderIndex()->GetBprim(HdPrimTypeTokens->renderBuffer,aov.renderBufferId));
-                if(aov.aovName==HdAovTokens->color) buffer=dynamic_cast<HdUERenderBuffer*>(renderBuffer);
+                // Karma's render variables call it C.
+                if(aov.aovName==HdAovTokens->color || aov.aovName=="C") buffer=dynamic_cast<HdUERenderBuffer*>(renderBuffer);
                 if(aov.aovName==HdAovTokens->depth) depth=dynamic_cast<HdUERenderBuffer*>(renderBuffer);
+                if (aov.aovName.GetString().starts_with("C_")) if (auto* target = dynamic_cast<HdUERenderBuffer*>(renderBuffer); target && target->GetWidth()) {
+                    Group group{aov.aovName.GetString().substr(2), {}, target};
+                    if (group.name != "emission") {
+                        group.lights = {group.name};
+                        for (const auto& text : definitions) if (const auto at = text.find('='); at != std::string::npos && text.substr(0, at) == group.name) group.lights = words(text.substr(at + 1), ' ');
+                        groups.push_back(group);
+                    } else groups.insert(groups.begin(), group);
+                }
             }
+            if (!groups.empty() && groups[0].name != "emission") groups.insert(groups.begin(), Group{"emission", {}, nullptr});
+            groupCount_ = groups.size();
             if (!buffer || !buffer->GetWidth() || !buffer->GetHeight()) {
                 std::string bindings;
                 for (const auto& aov:pass->GetAovBindings()) bindings+=" "+aov.aovName.GetString()+":"+aov.renderBufferId.GetString();
@@ -511,11 +570,13 @@ public:
                 s.backend->require(s.backend->asset_api().get_scene_status(s.session,&assets),"asset_scene_status");
                 const bool lightsChanged=assets.lights != s.submittedNativeLights;
                 s.nativeAssets=assets;
-                if (assets.loading) { s.error.clear(); s.assetRequestPending=true; converged_=false; return; }
-                if (assets.failed) { s.error=assets.message; s.assetRequestPending=true; converged_=true; return; }
+                if (assets.loading) { s.error.clear(); s.assetRequestPending=true; converged_=false; return alone; }
+                if (assets.failed) { s.error=assets.message; s.assetRequestPending=true; converged_=true; return alone; }
                 if (lightsChanged) { ++s.revision; submit(s); changed=true; }
             }
-            if (s.assetRequestPending) { changed=true; s.assetRequestPending=false; }
+            // A light group waiting for its environment is no edit of the scene.
+            bool retryGroup = false;
+            if (s.assetRequestPending) { if (stage_ && !changed) retryGroup = true; else changed=true; s.assetRequestPending=false; }
             const auto view = pass->GetWorldToViewMatrix();
             const auto projection = pass->GetProjectionMatrix();
             const auto settingsVersion = s.requestSettingsRevision;
@@ -548,9 +609,14 @@ public:
                             value=HdUEProjectDepth(value,projection_,centimetersPerUnit_);
 #endif
                         }
-                        depth->publish(frame,std::move(depthPixels));
+                        if (!stage_) depth->publish(frame,std::move(depthPixels));
                     }
-                    buffer->publish(frame, std::move(pixels));
+                    if (!stage_) buffer->publish(frame, std::move(pixels));
+                    else if (frame.converged && stage_ <= groups.size()) {
+                        if (stage_ == 1) emission_ = pixels;
+                        else if (emission_.size() == pixels.size()) for (size_t i = 0; i < pixels.size(); ++i) if (i % 4 != 3) pixels[i] = std::max(0.f, pixels[i] - emission_[i]);
+                        if (groups[stage_ - 1].buffer) groups[stage_ - 1].buffer->publish(frame, std::move(pixels));
+                    }
                     ++s.publishedFrames;
                     s.lastFrame = frame; lastFrame_ = frame.frame_id;
                 }
@@ -558,8 +624,13 @@ public:
             converged_ = s.lastFrame.frame_id && s.lastFrame.converged;
             const bool settingsChanged = settingsVersion != settingsVersion_;
             const bool cameraChanged = view != view_ || projection != projection_;
-            const bool needsRequest = changed || settingsChanged || cameraChanged;
-            const bool deferCamera = needsRequest && !changed && !settingsChanged && s.generation && !s.lastFrame.frame_id;
+            bool needsRequest = changed || settingsChanged || cameraChanged;
+            bool nextGroup = false;
+            if (retryGroup && !needsRequest) needsRequest = nextGroup = true;
+            else if (needsRequest && stage_) { stage_ = 0; filter(s, nullptr); }
+            else if (!needsRequest && converged_ && stage_ < groups.size()) { filter(s, &groups[stage_++]); needsRequest = nextGroup = true; }
+            else if (!needsRequest && converged_ && s.lightFilterActive) filter(s, nullptr);
+            const bool deferCamera = needsRequest && !nextGroup && !changed && !settingsChanged && s.generation && !s.lastFrame.frame_id;
             if (deferCamera) {
                 // Read the newest matrices on the next Execute; never queue every
                 // mouse event or invalidate an in-flight camera image repeatedly.
@@ -588,11 +659,12 @@ public:
                 if (pass->GetCamera() && (pass->GetCamera()->GetProjection() != HdCamera::Perspective ||
                     pass->GetCamera()->GetHorizontalApertureOffset() != 0 || pass->GetCamera()->GetVerticalApertureOffset() != 0))
                     throw std::runtime_error("This initial hdUE supports centered perspective cameras");
+                configureView(s);
                 const auto requestStart = std::chrono::steady_clock::now();
                 const auto requested=s.backend->api().request_render(s.session, &request);
                 if(requested==HDUE_PENDING) {
                     s.assetRequestPending=true; converged_=false; s.lastFrame={};
-                    buffer->invalidate(); if(depth) depth->invalidate(); s.error.clear(); return;
+                    buffer->invalidate(); if(depth) depth->invalidate(); s.error.clear(); return alone;
                 }
                 s.backend->require(requested, "request_render");
                 s.generation=request.generation;
@@ -601,20 +673,32 @@ public:
                 view_ = view; projection_ = projection; settingsVersion_ = settingsVersion;
                 s.submittedRequestSettingsRevision=settingsVersion;
                 centimetersPerUnit_=s.setting<double>("metersPerUnit",.01)*100.;
-                converged_ = false; s.lastFrame = {}; buffer->invalidate();
-                if(depth) depth->invalidate();
+                converged_ = false; s.lastFrame = {};
+                if (!stage_) { buffer->invalidate(); if (depth) depth->invalidate(); for (const auto& group : groups) if (group.buffer) group.buffer->invalidate(); }
             }
             { std::lock_guard lock(s.mutex); s.error.clear(); }
         } catch (const std::exception& error) {
             std::lock_guard lock(state_->mutex); state_->error = error.what(); converged_ = false;
+            // Nobody watches the statistics there, and husk would wait forever.
+            if (alone) { if (!failed_) TF_RUNTIME_ERROR("hdUE: %s", error.what()); failed_ = true; }
         }
+        return alone;
     }
 };
 }
 
+namespace {
+// Houdini and husk use renderMode for "batch" and "interactive".
+bool foreignMode(const TfToken& key, const VtValue& value) {
+    if (key != TfToken("renderMode")) return false;
+    const auto text = value.IsHolding<TfToken>() ? value.UncheckedGet<TfToken>().GetString() : value.IsHolding<std::string>() ? value.UncheckedGet<std::string>() : "";
+    return text != "realtime" && text != "pathtraced";
+}
+}
 HdUERenderDelegate::HdUERenderDelegate(const HdRenderSettingsMap& settings)
     : HdRenderDelegate(settings), state_(std::make_shared<HdUEState>()), registry_(std::make_shared<HdResourceRegistry>()) {
     state_->settings = settings;
+    if (const auto mode = settings.find(TfToken("renderMode")); mode != settings.end() && foreignMode(mode->first, mode->second)) state_->settings.erase(mode->first);
     for(const auto& [key,value]:settings) if(key.GetString().starts_with("hdUE:"))
         state_->settings[TfToken(key.GetString().substr(5))]=value;
     state_->wetBindings=std::make_shared<const VtDictionary>(state_->setting<VtDictionary>("surfaceEffects",{}));
@@ -624,6 +708,7 @@ HdUERenderDelegate::HdUERenderDelegate(const HdRenderSettingsMap& settings)
     const auto dll = state_->setting<std::string>("backendLibrary", TfGetenv("HDUE_BACKEND_DLL"));
     if (dll.empty()) throw std::runtime_error("hdUE requires backendLibrary and a host-initialized UELibrary runtime");
     state_->backend = std::make_shared<hdue::Backend>(std::filesystem::u8path(dll));
+    HdUESelfHostStart(state_->backend);
     HdueStatus status{}; status.struct_size = sizeof(status);
     state_->backend->require(state_->backend->api().get_status(&status), "get_status");
     if (status.state != HDUE_STATE_READY || !status.world_ready || !status.rhi_ready)
@@ -682,7 +767,8 @@ void HdUERenderDelegate::DestroyBprim(HdBprim* p) { delete p; }
 // surface is only approximated when there is none.
 TfTokenVector HdUERenderDelegate::GetMaterialRenderContexts() const { return {TfToken(), TfToken("mtlx")}; }
 HdAovDescriptor HdUERenderDelegate::GetDefaultAovDescriptor(const TfToken& name) const {
-    if(name==HdAovTokens->color) return HdAovDescriptor(HdFormatFloat32Vec4,false,VtValue(GfVec4f(0)));
+    // "C_name" is a light group and "C_emission" the light of materials.
+    if(name==HdAovTokens->color || name=="C" || name.GetString().starts_with("C_")) return HdAovDescriptor(HdFormatFloat32Vec4,false,VtValue(GfVec4f(0)));
 #if defined(HDUE_HOUDINI)
     if(name==HdAovTokens->depth) return HdAovDescriptor(HdFormatFloat32,false,VtValue(std::numeric_limits<float>::max()));
 #endif
@@ -695,15 +781,23 @@ HdRenderSettingDescriptorList HdUERenderDelegate::GetRenderSettingDescriptors() 
     {"Viewer light intensity", TfToken("viewerLightIntensity"), VtValue(4.f)},
     {"Maximum texture resolution (0: file size)", TfToken("textureMaxResolution"), VtValue(0)},
     {"Texture mipmaps", TfToken("textureMipmaps"), VtValue(true)},
+    {"Transparent background", TfToken("transparentBackground"), VtValue(false)},
+    {"Light units (hdue or karma)", TfToken("lightModel"), VtValue(std::string("hdue"))},
+    {"Final gather quality", TfToken("finalGatherQuality"), VtValue(1.f)}, {"Reflection quality", TfToken("reflectionQuality"), VtValue(1.f)},
+    {"Lumen scene lighting quality", TfToken("sceneLightingQuality"), VtValue(1.f)}, {"Lumen scene detail", TfToken("sceneDetail"), VtValue(1.f)},
+    {"Lumen trace distance (m)", TfToken("maxTraceDistance"), VtValue(200.f)}, {"Lumen reflection bounces", TfToken("maxReflectionBounces"), VtValue(1)},
+    {"Path Tracer bounces (0: automatic)", TfToken("pathTracingBounces"), VtValue(0)},
     {"Environment cube resolution",TfToken("domeResolution"),VtValue(512)} }; }
 void HdUERenderDelegate::SetRenderSetting(const TfToken& key, const VtValue& value) {
     if(key.GetString().starts_with("hdUE:")) { SetRenderSetting(TfToken(key.GetString().substr(5)),value); return; }
     if (key==TfToken("stageMetersPerUnit")) {
         SetRenderSetting(TfToken("metersPerUnit"),value); return;
     }
+    if (foreignMode(key, value)) return;
     std::lock_guard lock(state_->mutex);
     const auto old=state_->settings.find(key);
     if (old!=state_->settings.end() && old->second==value) return;
+    if (TfGetenvBool("HDUE_TRACE_SCENE", false)) TF_STATUS("hdUE setting %s = %s", key.GetText(), TfStringify(value).c_str());
     HdRenderDelegate::SetRenderSetting(key, value);
     if (key == TfToken("nativeMaterialParameters")) {
         const auto previous = state_->setting<VtDictionary>("nativeMaterialParameters", {});
@@ -722,7 +816,9 @@ void HdUERenderDelegate::SetRenderSetting(const TfToken& key, const VtValue& val
             TF_STATUS("hdUE wet settings: renderIndex=%p rprims=%zu",state_->renderIndex,state_->renderIndex?state_->renderIndex->GetRprimIds().size():0);
     }
     if (key==TfToken("renderMode") || key==TfToken("samplesPerPixel") || key==TfToken("warmupFrames") ||
-        key==TfToken("lumenEnabled") || key==TfToken("timeSeconds")) ++state_->requestSettingsRevision;
+        key==TfToken("lumenEnabled") || key==TfToken("timeSeconds") || key==TfToken("transparentBackground") || key==TfToken("lightGroups") ||
+        key==TfToken("finalGatherQuality") || key==TfToken("reflectionQuality") || key==TfToken("sceneLightingQuality") || key==TfToken("sceneDetail") ||
+        key==TfToken("maxTraceDistance") || key==TfToken("maxReflectionBounces") || key==TfToken("pathTracingBounces")) ++state_->requestSettingsRevision;
     if (key==TfToken("houdini:frame") || key==TfToken("houdini:fps")) {
         const double frame=state_->setting<double>("houdini:frame",1.);
         const double fps=state_->setting<double>("houdini:fps",24.);

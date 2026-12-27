@@ -5,7 +5,7 @@ HdUERenderBuffer::HdUERenderBuffer(const SdfPath& id) : HdRenderBuffer(id) {}
 bool HdUERenderBuffer::Allocate(const GfVec3i& dimensions, HdFormat format, bool multi) {
     std::lock_guard lock(mutex_);
     if (maps_ || dimensions[0] < 1 || dimensions[1] < 1 || dimensions[0] > 8192 || dimensions[1] > 8192 ||
-        dimensions[2] != 1 || (format != HdFormatFloat32Vec4 && format != HdFormatFloat32)) {
+        dimensions[2] != 1 || (format != HdFormatFloat32Vec4 && format != HdFormatFloat32Vec3 && format != HdFormatFloat32)) {
         allocationError_="dimensions="+std::to_string(dimensions[0])+","+std::to_string(dimensions[1])+","+std::to_string(dimensions[2])+
             " format="+std::to_string(int(format))+" multisampled="+std::to_string(multi)+" maps="+std::to_string(maps_);
         return false;
@@ -38,6 +38,10 @@ void HdUERenderBuffer::_Deallocate() { std::lock_guard lock(mutex_); pixels_.res
 void HdUERenderBuffer::publish(const HdueFrameInfo& frame, std::vector<float> pixels) {
     std::lock_guard lock(mutex_);
     const size_t channels=HdGetComponentCount(format_);
+    if (channels == 3 && pixels.size() == size_t(width_) * height_ * 4) {   // a color without alpha
+        for (size_t i = 0; i < size_t(width_) * height_; ++i) for (int c = 0; c < 3; ++c) pixels[i * 3 + c] = pixels[i * 4 + c];
+        pixels.resize(size_t(width_) * height_ * 3);
+    }
     if (frame.width != width_ || frame.height != height_ || pixels.size() != size_t(width_) * height_ * channels) return;
     // UE's C ABI is top-down. Hydra/Hdx CPU AOVs use a lower-left origin.
     const size_t row = size_t(width_) * channels;

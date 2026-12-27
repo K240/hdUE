@@ -66,3 +66,5 @@ _Static_assert(sizeof(HdueDepthApi) == 24, "Optional depth extension C ABI layou
 _Static_assert(sizeof(HdueTexture) == 80 && offsetof(HdueTexture, uv) == 56, "texture layout");
 _Static_assert(offsetof(HduePreviewMaterial, textures) == 16 && sizeof(HduePreviewMaterial) == 16 + 7 * 80 + 8, "preview material layout");
 _Static_assert(sizeof(HduePreviewBatch) == 16 && sizeof(HdueTextureOptions) == 16 && sizeof(HdueTextureStatus) == 544, "preview batch layout");
+#include "hdue/view_api.h"
+_Static_assert(sizeof(HdueViewOptions) == 40 && offsetof(HdueViewOptions, max_trace_distance_cm) == 24, "view options layout");
