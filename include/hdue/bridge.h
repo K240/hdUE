@@ -46,7 +46,9 @@ enum {
     HDUE_STATE_STOPPED = 4
 };
 enum { HDUE_REALTIME = 0, HDUE_PATH_TRACED = 1 };
-enum { HDUE_RGBA32_FLOAT = 1, HDUE_SCENE_LINEAR_SRGB = 1, HDUE_MESH_REQUIRE_NANITE = 1 };
+enum { HDUE_RGBA32_FLOAT = 1, HDUE_SCENE_LINEAR_SRGB = 1, HDUE_MESH_REQUIRE_NANITE = 1,
+    /* Render back faces. Applies to generic preview materials only. */
+    HDUE_MESH_DOUBLE_SIDED = 2 };
 
 /* Every descriptor is caller-owned. Set struct_size to sizeof(the descriptor).
  * Strings are UTF-8 and are copied during the call. No UE/pxr/STL type, native

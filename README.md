@@ -257,6 +257,10 @@ Transform, visibility, deletion, and re-creation are supported. Level transforms
 
 `Prepare-ProjectAssets.ps1` accepts explicit private content inputs and a required map. Keep all input projects, catalogs, generated scenes, and runtime profiles local and ignored. Resolve missing classes/plugins before claiming complete reproduction. The catalog-driven scene generator has no private asset paths embedded in its defaults.
 
+## Sidedness
+
+Generic materials follow the mesh `doubleSided` attribute, which defaults to false in USD: back faces are culled unless it is set. Picking uses the same rule. Prepared MaterialX, Substrate Builder, and native materials keep their own culling.
+
 ## Opacity and glass
 
 Generic `displayOpacity` maps to Substrate coverage. Constant values and identical values across another domain are supported; varying values are reduced with a warning. Opaque and translucent parents are selected accordingly. The project enables rect lights and shadowed local lights on translucent surfaces, which UE disables by default; existing content must be cooked again for this to take effect.

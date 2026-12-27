@@ -38,6 +38,10 @@ private:
     TMap<FString, FVector> CameraLightDirections;
     TMap<FString, FString> MeshMaterials;
     TMap<FString, TStrongObjectPtr<UMaterialInterface>> Materials;
+    // Culling is fixed when a material is cooked. Generic materials therefore
+    // keep a second instance with the same parameters for double-sided meshes.
+    TMap<FString, TStrongObjectPtr<UMaterialInstanceDynamic>> DoubleSidedMaterials;
+    TSet<FString> DoubleSidedMeshes;
     struct FWet {
         FString Asset;
         UMaterialInterface* Base = nullptr;
@@ -52,4 +56,5 @@ private:
     TMap<FString, TSharedPtr<FNativePickGeometry>> NativePickGeometry;
     void Remove(const FString& Id);
     void BindMaterials();
+    void SyncDoubleSided(const FString& MaterialId);
 };

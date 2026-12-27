@@ -51,13 +51,14 @@ HdueResult FHdueScene::SetMaterialParameters(const HdueMaterialUpdate& Update, F
         else if (P.type == HDUE_PARAMETER_VECTOR) Material->SetVectorParameterValue(Name, FLinearColor(P.value[0], P.value[1], P.value[2], P.value[3]));
         else Material->SetTextureParameterValue(Name, LoadedTextures[TextureIndex++].Get());
     }
+    SyncDoubleSided(UTF8_TO_TCHAR(Update.material_id));
     return HDUE_OK;
 }
 HdueResult FHdueScene::ApplyEmission(const HdueEmissionBatch& Batch, FString& Error) {
     if (Batch.struct_size != sizeof(Batch) || Batch.emission_count > 100000 || (Batch.emission_count && !Batch.emissions)) {
         Error = TEXT("Invalid emission batch."); return HDUE_INVALID_ARGUMENT;
     }
-    struct FPrepared { UMaterialInstanceDynamic* Material; FLinearColor Color; TStrongObjectPtr<UTexture2D> Texture; };
+    struct FPrepared { FString Id; UMaterialInstanceDynamic* Material; FLinearColor Color; TStrongObjectPtr<UTexture2D> Texture; };
     TArray<FPrepared> Prepared;
     for (uint32 I = 0; I < Batch.emission_count; ++I) {
         const auto& D = Batch.emissions[I];
@@ -72,7 +73,7 @@ HdueResult FHdueScene::ApplyEmission(const HdueEmissionBatch& Batch, FString& Er
         if (!Material->GetVectorParameterValue(FMaterialParameterInfo(TEXT("EmissiveColor")), Current)) {
             Error = TEXT("The cooked material has no emission; prepare/cook current content."); return HDUE_NOT_SUPPORTED;
         }
-        FPrepared Item{Material, FLinearColor(D.color[0], D.color[1], D.color[2])};
+        FPrepared Item{UTF8_TO_TCHAR(D.material_id), Material, FLinearColor(D.color[0], D.color[1], D.color[2])};
         if (D.texture_file && *D.texture_file) {
             Item.Texture.Reset(FImageUtils::ImportFileAsTexture2D(UTF8_TO_TCHAR(D.texture_file)));
             if (!Item.Texture) { Error = TEXT("Failed to import emissive texture."); return HDUE_INVALID_ARGUMENT; }
@@ -82,6 +83,7 @@ HdueResult FHdueScene::ApplyEmission(const HdueEmissionBatch& Batch, FString& Er
     for (const auto& Item : Prepared) {
         Item.Material->SetVectorParameterValue(TEXT("EmissiveColor"), Item.Color);
         if (Item.Texture) Item.Material->SetTextureParameterValue(TEXT("EmissiveTexture"), Item.Texture.Get());
+        SyncDoubleSided(Item.Id);
     }
     return HDUE_OK;
 }

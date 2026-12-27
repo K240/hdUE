@@ -70,6 +70,7 @@ public:
         mesh.material = delegate->GetMaterialId(GetId()).GetString();
         mesh.transform = delegate->GetTransform(GetId());
         mesh.visible = delegate->GetVisible(GetId());
+        mesh.doubleSided = delegate->GetDoubleSided(GetId());
         mesh.sceneAsset = value(delegate->Get(GetId(), TfToken("hdue:asset")), std::string());
         if (!mesh.sceneAsset.empty() && SdfPath(mesh.scenePath).GetName() == "__HdUEAssetProxy")
             mesh.scenePath = SdfPath(mesh.scenePath).GetParentPath().GetString();
@@ -148,7 +149,8 @@ public:
                 previous->second.sceneAsset==part.sceneAsset && previous->second.transform==part.transform && previous->second.visible==part.visible;
             const bool meshChanged = !onlyNativeBounds && (previous == state->meshes.end() || previous->second.points != part.points ||
                 previous->second.normals != part.normals || previous->second.uv != part.uv || previous->second.transform != part.transform ||
-                previous->second.material != part.material || previous->second.visible != part.visible || previous->second.sceneAsset != part.sceneAsset);
+                previous->second.material != part.material || previous->second.visible != part.visible || previous->second.sceneAsset != part.sceneAsset ||
+                previous->second.doubleSided != part.doubleSided);
             const auto id = part.id;
             const bool maskChanged=previous==state->meshes.end() || previous->second.masks!=part.masks || previous->second.maskErrors!=part.maskErrors;
             state->meshes[id] = std::move(part);

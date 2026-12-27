@@ -27,7 +27,7 @@ struct HdUEMeshData {
     std::map<std::string, std::string> maskErrors;
     std::vector<uint32_t> sourceCorners;
     GfMatrix4d transform{1};
-    bool visible = true;
+    bool visible = true, doubleSided = false;
     std::shared_ptr<const HdUEPickMesh> pickMesh;
 };
 struct HdUEMaterialData {

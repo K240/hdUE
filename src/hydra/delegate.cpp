@@ -139,6 +139,7 @@ void submit(HdUEState& state) {
         desc.positions = p.data(); desc.normals = n.empty() ? nullptr : n.data(); desc.uv = uv.empty() ? nullptr : uv.data();
         desc.indices = index.data(); desc.vertex_count = uint32_t(data.points.size()); desc.index_count = uint32_t(index.size()); desc.visible = data.visible;
         desc.flags = state.setting<bool>("requireNanite", false) && !nativeMeshes.back().empty() ? HDUE_MESH_REQUIRE_NANITE : 0;
+        if (data.doubleSided) desc.flags |= HDUE_MESH_DOUBLE_SIDED;
         for (int i = 0; i < 4; ++i) desc.transform[i * 4 + i] = 1;
         if (!nativeMeshes.back().empty()) {
             // The cooked sample cube has side 100 cm. Native geometry keeps its
@@ -771,7 +772,9 @@ bool HdUERenderDelegate::InvokeCommand(const TfToken& command, const HdCommandAr
     for (const auto& [id, mesh] : state_->meshes) {
         if (!mesh.visible || !mesh.pickMesh || !asset(*state_, "nativeMeshAssets", id).empty() || std::abs(mesh.transform.GetDeterminant()) < 1e-20) continue;
         const auto material = asset(*state_, "nativeMaterialAssets", mesh.material);
-        const bool twoSided = !material.empty() && (state_->pickMaterialFlags.at(material) & HDUE_PICK_MATERIAL_TWO_SIDED);
+        // Native materials own their culling; USD sidedness selects the generic one.
+        const bool twoSided = material.empty() ? mesh.doubleSided && mesh.sceneAsset.empty() :
+            (state_->pickMaterialFlags.at(material) & HDUE_PICK_MATERIAL_TWO_SIDED) != 0;
         const auto inverse = mesh.transform.GetInverse();
         // Preserve the ray parameter through nonuniform/negative scale.
         const GfRay local(inverse.Transform(origin), inverse.TransformDir(direction));

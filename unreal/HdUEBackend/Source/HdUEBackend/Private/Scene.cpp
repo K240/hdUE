@@ -72,9 +72,16 @@ void FHdueScene::Remove(const FString& Id) {
         Actors.Remove(Id);
     }
     Materials.Remove(Id);
+    DoubleSidedMaterials.Remove(Id);
     MeshMaterials.Remove(Id);
+    DoubleSidedMeshes.Remove(Id);
     WetBindings.Remove(Id);
     GeometryRevisions.Remove(Id);
+}
+void FHdueScene::SyncDoubleSided(const FString& MaterialId) {
+    const auto* Source = Materials.Find(MaterialId);
+    const auto* Twin = DoubleSidedMaterials.Find(MaterialId);
+    if (Source && Twin) (*Twin)->CopyParameterOverrides(Cast<UMaterialInstanceDynamic>(Source->Get()));
 }
 void FHdueScene::BindMaterials() {
     for (const auto& Entry : MeshMaterials) {
@@ -83,6 +90,8 @@ void FHdueScene::BindMaterials() {
         auto* Component = (*Actor)->FindComponentByClass<UMeshComponent>();
         if (const auto* Material = Materials.Find(Entry.Value)) {
             UMaterialInterface* Desired=Material->Get();
+            const auto* Twin = DoubleSidedMeshes.Contains(Entry.Key) ? DoubleSidedMaterials.Find(Entry.Value) : nullptr;
+            if (Twin) Desired=Twin->Get();
             if (const auto* Wet = WetBindings.Find(Entry.Key); Wet && (*Wet)->Base == Material->Get() &&
                 (*Wet)->Revision == GeometryRevisions.FindRef(Entry.Key)) Desired=(*Wet)->Material.Get();
             if (Component->GetMaterial(0)!=Desired) Component->SetMaterial(0,Desired);
@@ -116,6 +125,7 @@ bool FHdueScene::Apply(const HdueSceneBatch& Batch, FString& Error) {
             if (It->GetLevel()==World->PersistentLevel && (It->FindComponentByClass<UMeshComponent>() || It->FindComponentByClass<ULightComponent>())) Fixtures.Add(*It);
         for (auto* A : Fixtures) World->DestroyActor(A);
         Actors.Empty(); CameraLightDirections.Empty(); MeshMaterials.Empty(); Materials.Empty();
+        DoubleSidedMaterials.Empty(); DoubleSidedMeshes.Empty();
         WetBindings.Empty(); GeometryRevisions.Empty();
     }
     for (uint32 Index = 0; Index < Batch.removed_count; ++Index) {
@@ -125,6 +135,7 @@ bool FHdueScene::Apply(const HdueSceneBatch& Batch, FString& Error) {
         const auto& Desc = Batch.materials[Index];
         if (!Desc.id) { Error = TEXT("Material has no ID."); return false; }
         UMaterialInterface* Material = nullptr;
+        UMaterialInstanceDynamic* DoubleSided = nullptr;
         if (Desc.native_asset && *Desc.native_asset) {
             Material = LoadObject<UMaterialInterface>(nullptr, UTF8_TO_TCHAR(Desc.native_asset));
             if (Material) {
@@ -152,10 +163,21 @@ bool FHdueScene::Apply(const HdueSceneBatch& Batch, FString& Error) {
                     Instance->SetTextureParameterValue(TEXT("BaseColorTexture"), Texture);
                 }
                 Material = Instance;
+                const TCHAR* TwinPath = Opacity < 1.f
+                    ? TEXT("/Game/HdUE/M_PreviewSurfaceTranslucentDoubleSided.M_PreviewSurfaceTranslucentDoubleSided")
+                    : TEXT("/Game/HdUE/M_PreviewSurfaceDoubleSided.M_PreviewSurfaceDoubleSided");
+                auto* TwinParent = LoadObject<UMaterialInterface>(nullptr, TwinPath);
+                if (!TwinParent) { Error = TEXT("Double-sided material asset missing. Prepare/cook current content."); return false; }
+                DoubleSided = UMaterialInstanceDynamic::Create(TwinParent, World);
             }
         }
         if (!Material) { Error = TEXT("Material asset missing. Prepare/cook content or check the native asset path."); return false; }
-        Materials.Add(UTF8_TO_TCHAR(Desc.id), TStrongObjectPtr<UMaterialInterface>(Material));
+        const FString MaterialId = UTF8_TO_TCHAR(Desc.id);
+        Materials.Add(MaterialId, TStrongObjectPtr<UMaterialInterface>(Material));
+        if (DoubleSided) {
+            DoubleSidedMaterials.Add(MaterialId, TStrongObjectPtr<UMaterialInstanceDynamic>(DoubleSided));
+            SyncDoubleSided(MaterialId);
+        } else DoubleSidedMaterials.Remove(MaterialId);
     }
     for (uint32 Index = 0; Index < Batch.mesh_count; ++Index) {
         const auto& Desc = Batch.meshes[Index];
@@ -228,6 +250,7 @@ bool FHdueScene::Apply(const HdueSceneBatch& Batch, FString& Error) {
             ++GeometryRevisions.FindOrAdd(Id); ++GeometryUploads;
         }
         MeshMaterials.Add(Id, Desc.material_id ? UTF8_TO_TCHAR(Desc.material_id) : TEXT(""));
+        if (Desc.flags & HDUE_MESH_DOUBLE_SIDED) DoubleSidedMeshes.Add(Id); else DoubleSidedMeshes.Remove(Id);
     }
     for (uint32 Index = 0; Index < Batch.light_count; ++Index) {
         const auto& Desc = Batch.lights[Index];

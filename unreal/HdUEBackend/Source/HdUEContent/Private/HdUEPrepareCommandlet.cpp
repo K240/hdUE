@@ -33,7 +33,7 @@ bool SaveAsset(UObject* Asset) {
     FAssetRegistryModule::AssetCreated(Asset);
     return UPackage::SavePackage(Package, Asset, *File, Args);
 }
-UMaterial* CreatePBR(const TCHAR* Name, FLinearColor Color, float Metal, float Roughness, bool Translucent = false) {
+UMaterial* CreatePBR(const TCHAR* Name, FLinearColor Color, float Metal, float Roughness, bool Translucent = false, bool DoubleSided = false) {
     const FString Path = FString(TEXT("/Game/HdUE/")) + Name;
     UPackage* Package = CreatePackage(*Path);
     auto* Material = LoadObject<UMaterial>(nullptr, *(Path + TEXT(".") + Name), nullptr, LOAD_NoWarn);
@@ -41,7 +41,7 @@ UMaterial* CreatePBR(const TCHAR* Name, FLinearColor Color, float Metal, float R
     bool Current = false;
     if (Material) for (const auto& Expression : Material->GetExpressionCollection().Expressions)
         if (const auto* Vector = Cast<UMaterialExpressionVectorParameter>(Expression)) Current |= Vector->ParameterName == TEXT("EmissiveColor");
-    if (Material && Current && Material->HasSubstrateFrontMaterialConnected() &&
+    if (Material && Current && bool(Material->TwoSided) == DoubleSided && Material->HasSubstrateFrontMaterialConnected() &&
         (!Translucent || Material->GetBlendMode() == BLEND_TranslucentGreyTransmittance)) return Material;
     if (!Material) Material = NewObject<UMaterial>(Package, Name, RF_Public | RF_Standalone);
     Material->PreEditChange(nullptr);
@@ -92,6 +92,7 @@ UMaterial* CreatePBR(const TCHAR* Name, FLinearColor Color, float Metal, float R
         Material->BlendMode = BLEND_TranslucentGreyTransmittance;
         Material->TranslucencyLightingMode = TLM_SurfacePerPixelLighting;
     }
+    Material->TwoSided = DoubleSided;
     Material->PostEditChange();
     return SaveAsset(Material) ? Material : nullptr;
 }
@@ -175,11 +176,13 @@ int32 UHdUEPrepareCommandlet::Main(const FString& Params)
 {
     UMaterial* Preview = CreatePBR(TEXT("M_PreviewSurface"), FLinearColor(0.7f, 0.7f, 0.7f), 0, 0.5f);
     UMaterial* Translucent = CreatePBR(TEXT("M_PreviewSurfaceTranslucent"), FLinearColor(0.7f, 0.7f, 0.7f), 0, 0.5f, true);
+    UMaterial* PreviewDoubleSided = CreatePBR(TEXT("M_PreviewSurfaceDoubleSided"), FLinearColor(0.7f, 0.7f, 0.7f), 0, 0.5f, false, true);
+    UMaterial* TranslucentDoubleSided = CreatePBR(TEXT("M_PreviewSurfaceTranslucentDoubleSided"), FLinearColor(0.7f, 0.7f, 0.7f), 0, 0.5f, true, true);
     UMaterial* Glass = CreateGlass();
     UMaterial* Native = CreatePBR(TEXT("M_Native"), FLinearColor(0.05f, 0.15f, 0.8f), 0.6f, 0.15f);
     UMaterial* Red = CreatePBR(TEXT("M_ReferenceRed"), FLinearColor(0.7f, 0.05f, 0.02f), 0.05f, 0.4f);
     UMaterial* Grey = CreatePBR(TEXT("M_ReferenceGrey"), FLinearColor(0.4f, 0.4f, 0.4f), 0.f, 0.7f);
-    if (!Preview || !Translucent || !Glass || !Native || !Red || !Grey) return 3;
+    if (!Preview || !Translucent || !PreviewDoubleSided || !TranslucentDoubleSided || !Glass || !Native || !Red || !Grey) return 3;
     for (auto* Material : {Preview, Native, Red, Grey}) {
         if (!Material->bUsedWithNanite) {
             Material->PreEditChange(nullptr);
