@@ -37,6 +37,10 @@ The Solaris lighting run produced five converged renderer states and two composi
 
 `Verify.ps1` combines these checks with native-versus-Hydra HDR comparison. The historical synthetic comparison achieved normalized RGB RMSE of 0.0778%, below the 1% threshold. This is a fixture-specific result, not a general equivalence guarantee.
 
+`tests/preview_maps_render.py`, `tests/instancing_render.py`, `tests/shapes_scene.py`, `tests/light_match.py`, and `tests/light_groups.py` generate and check small scenes for textures, instances, curves and shapes, Karma light units, and light groups with alpha; each file starts with its commands. With Karma light units, twelve kinds of light came within 0.94 to 1.00 of Karma. `tests/houdini_settings.py` checks the settings node in hython.
+
+Real-time pictures taken right after a scene change depend on how far Lumen has gathered indirect light: repeated viewport captures of one interior varied by up to 3.5 percent in brightness. husk settles first; the same frame from two sequences then agreed within 0.3 percent.
+
 ## usdview
 
 `Test-Usdview.ps1` covers native presentation, convergence, edits, resizing, camera navigation, renderer switching, stage reopening, selection, and shutdown. The synthetic regression includes 24 captured frames and ten picking operations.

@@ -105,7 +105,7 @@ Generic Hydra translation supports meshes, cameras, materials, and distant, sphe
 
 Missing or zero normals are generated from area-weighted vertex adjacency before subset partitioning, so material boundaries share the same shading normals. Authored normals are retained. Author explicit face-varying normals or split vertices where hard edges are required; normal generation does not subdivide geometry or apply subdivision creases. The smoke fixture authors its box normals explicitly.
 
-Hydra instancing, curves, points, and volumes are not implemented. The Solaris settings subnet expands instanceable references in its own layer for editable mesh/material translation; point instancers remain unsupported.
+Point instancers and instanceable references become Unreal instances. Curves (linear, bezier, b-spline, Catmull-Rom) become tubes, or ribbons where they have normals; `primvars:hdue:curveSides` and `primvars:hdue:curveSegments` set their detail. Cubes, spheres, cylinders, cones, capsules, and planes are generated. Points and volumes are not implemented. The Solaris settings subnet expands, in its own layer, only those instanceable references which contain something it has to edit.
 
 Camera controls include orbit, pan, and dolly. Continuous updates are coalesced. Lumen retains its ViewState during camera motion; scene, material, time, resolution, and Path Tracer request changes reset accumulation.
 
@@ -182,7 +182,19 @@ The deferred call runs on the UI owner thread. Selecting the renderer alone does
 
 When Reference or Edit LOPs are added after `hdUE_settings`, the host places an `hdUE_viewport_prepare` LOP after the displayed output. This final layer expands instanceable references and resolves embedded/COP images before material binding and Hydra translation. Transforms on the reference prim and its ancestors continue through the same layer. The artist's input layers and referenced files retain their original instancing and attributes. The generated LOP follows display-output changes and is removed when switching renderers or closing the host; connections through it are preserved.
 
-Color and real UE depth share a frame ID and generation. Solaris receives linear axial depth in stage units with `depthstyle: linear`. The current target is one active hdUE viewport with a centered perspective camera. Standard selection outlines, ID AOVs, precise native viewport picking, husk, and USD Render ROP integration are not implemented. Use the Scene Graph Tree for prim selection and editing.
+Color and real UE depth share a frame ID and generation. Solaris receives linear axial depth in stage units with `depthstyle: linear`. The current target is one active hdUE viewport with a centered perspective camera. Standard selection outlines, ID AOVs, precise native viewport picking, and USD Render ROP integration are not implemented. See below for husk. Use the Scene Graph Tree for prim selection and editing.
+
+### Settings and files
+
+`hdue_houdini.settings_node()` takes camera and resolution from the render settings upstream, such as Karma's. Its **Light units** select `karma`, measured against Karma with `tests/light_match.py`, or `hdUE (legacy)`, the units of earlier versions. New nodes use Karma's; saved nodes, and files opened with `Launch-Houdini.ps1 -InputUsd` unless `-LightModel karma` is given, keep the earlier ones.
+
+`Render-Husk.ps1` writes pictures without a Houdini window, with Karma light units unless `-LightModel hdue` is given:
+
+```powershell
+.\scripts\Render-Husk.ps1 -InputUsd shot.usd -Settings /Render/rendersettings -Output 'out/shot.$F4.exr' -Frames 1,48
+```
+
+The delegate then runs Unreal itself (`HDUE_PROJECT`, `HDUE_BACKEND_DLL`). Before the first picture it draws `hdUE:settleFrames` (64) unseen frames, because Lumen gathers bounces across pictures; render each camera cut in its own call. `hdUE:transparentBackground` writes antialiased coverage of opaque geometry to alpha. A render variable `C_<name>` holds one light group of `hdUE:lightGroups` (`key=/lights/sun;dome=/lights/dome`, or a light's name) and `C_emission` the light of materials; every group is another render. `tests/light_groups.py` checks both.
 
 ### COP textures
 
