@@ -37,7 +37,11 @@ UMaterial* CreatePBR(const TCHAR* Name, FLinearColor Color, float Metal, float R
     const FString Path = FString(TEXT("/Game/HdUE/")) + Name;
     UPackage* Package = CreatePackage(*Path);
     auto* Material = LoadObject<UMaterial>(nullptr, *(Path + TEXT(".") + Name), nullptr, LOAD_NoWarn);
-    if (Material && Material->HasSubstrateFrontMaterialConnected() &&
+    // Rebuild content prepared before the current graph.
+    bool Current = false;
+    if (Material) for (const auto& Expression : Material->GetExpressionCollection().Expressions)
+        if (const auto* Vector = Cast<UMaterialExpressionVectorParameter>(Expression)) Current |= Vector->ParameterName == TEXT("EmissiveColor");
+    if (Material && Current && Material->HasSubstrateFrontMaterialConnected() &&
         (!Translucent || Material->GetBlendMode() == BLEND_TranslucentGreyTransmittance)) return Material;
     if (!Material) Material = NewObject<UMaterial>(Package, Name, RF_Public | RF_Standalone);
     Material->PreEditChange(nullptr);
@@ -60,7 +64,15 @@ UMaterial* CreatePBR(const TCHAR* Name, FLinearColor Color, float Metal, float R
     Slab->DiffuseAlbedo.Connect(0, Conversion);
     Slab->F0.Connect(1, Conversion);
     Slab->Roughness.Connect(0, Rough);
-    const TArray<UMaterialExpression*> Expressions = { Base, Metallic, Rough, Texture, Multiply, Conversion, Slab };
+    auto* Emissive = NewObject<UMaterialExpressionVectorParameter>(Material);
+    Emissive->ParameterName = TEXT("EmissiveColor"); Emissive->DefaultValue = FLinearColor::Black;
+    auto* EmissiveTexture = NewObject<UMaterialExpressionTextureSampleParameter2D>(Material);
+    EmissiveTexture->ParameterName = TEXT("EmissiveTexture");
+    EmissiveTexture->Texture = Texture->Texture;
+    auto* Emission = NewObject<UMaterialExpressionMultiply>(Material);
+    Emission->A.Connect(0, Emissive); Emission->B.Connect(0, EmissiveTexture);
+    Slab->EmissiveColor.Connect(0, Emission);
+    const TArray<UMaterialExpression*> Expressions = { Base, Metallic, Rough, Texture, Multiply, Conversion, Emissive, EmissiveTexture, Emission, Slab };
     for (UMaterialExpression* Expression : Expressions)
         Material->GetExpressionCollection().AddExpression(Expression);
     auto* Data = Material->GetEditorOnlyData();

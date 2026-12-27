@@ -23,6 +23,13 @@ Backend::Backend(const std::filesystem::path& dll) {
             candidate.struct_size == sizeof(candidate) && candidate.abi_version == HDUE_SURFACE_ABI_VERSION &&
             candidate.apply && candidate.get_status) surfaceApi_ = candidate;
     }
+    const auto emission = reinterpret_cast<HdueGetEmissionApiFn>(GetProcAddress(static_cast<HMODULE>(module_), "hdue_get_emission_api"));
+    if (emission) {
+        HdueEmissionApi candidate{};
+        if (emission(HDUE_EMISSION_ABI_VERSION, sizeof(candidate), &candidate) == HDUE_OK &&
+            candidate.struct_size == sizeof(candidate) && candidate.abi_version == HDUE_EMISSION_ABI_VERSION &&
+            candidate.apply) emissionApi_ = candidate;
+    }
     const auto lighting=reinterpret_cast<HdueGetLightingApiFn>(GetProcAddress(static_cast<HMODULE>(module_),"hdue_get_lighting_api"));
     if(lighting) {
         HdueLightingApi candidate{};

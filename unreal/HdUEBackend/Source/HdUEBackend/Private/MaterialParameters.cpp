@@ -1,6 +1,7 @@
 #include "Scene.h"
 #include "Materials/MaterialInstanceDynamic.h"
-#include "Engine/Texture.h"
+#include "Engine/Texture2D.h"
+#include "ImageUtils.h"
 #include "MaterialShared.h"
 #include "RHI.h"
 #include "RenderUtils.h"
@@ -49,6 +50,38 @@ HdueResult FHdueScene::SetMaterialParameters(const HdueMaterialUpdate& Update, F
         if (P.type == HDUE_PARAMETER_SCALAR) Material->SetScalarParameterValue(Name, P.value[0]);
         else if (P.type == HDUE_PARAMETER_VECTOR) Material->SetVectorParameterValue(Name, FLinearColor(P.value[0], P.value[1], P.value[2], P.value[3]));
         else Material->SetTextureParameterValue(Name, LoadedTextures[TextureIndex++].Get());
+    }
+    return HDUE_OK;
+}
+HdueResult FHdueScene::ApplyEmission(const HdueEmissionBatch& Batch, FString& Error) {
+    if (Batch.struct_size != sizeof(Batch) || Batch.emission_count > 100000 || (Batch.emission_count && !Batch.emissions)) {
+        Error = TEXT("Invalid emission batch."); return HDUE_INVALID_ARGUMENT;
+    }
+    struct FPrepared { UMaterialInstanceDynamic* Material; FLinearColor Color; TStrongObjectPtr<UTexture2D> Texture; };
+    TArray<FPrepared> Prepared;
+    for (uint32 I = 0; I < Batch.emission_count; ++I) {
+        const auto& D = Batch.emissions[I];
+        if (D.struct_size != sizeof(D) || D.reserved || !D.material_id || !FMath::IsFinite(D.color[0]) ||
+            !FMath::IsFinite(D.color[1]) || !FMath::IsFinite(D.color[2])) {
+            Error = TEXT("Invalid emission descriptor or non-finite color."); return HDUE_INVALID_ARGUMENT;
+        }
+        const auto* Entry = Materials.Find(UTF8_TO_TCHAR(D.material_id));
+        auto* Material = Entry ? Cast<UMaterialInstanceDynamic>(Entry->Get()) : nullptr;
+        if (!Material) { Error = TEXT("Material instance was not found in the scene."); return HDUE_INVALID_ARGUMENT; }
+        FLinearColor Current;
+        if (!Material->GetVectorParameterValue(FMaterialParameterInfo(TEXT("EmissiveColor")), Current)) {
+            Error = TEXT("The cooked material has no emission; prepare/cook current content."); return HDUE_NOT_SUPPORTED;
+        }
+        FPrepared Item{Material, FLinearColor(D.color[0], D.color[1], D.color[2])};
+        if (D.texture_file && *D.texture_file) {
+            Item.Texture.Reset(FImageUtils::ImportFileAsTexture2D(UTF8_TO_TCHAR(D.texture_file)));
+            if (!Item.Texture) { Error = TEXT("Failed to import emissive texture."); return HDUE_INVALID_ARGUMENT; }
+        }
+        Prepared.Add(MoveTemp(Item));
+    }
+    for (const auto& Item : Prepared) {
+        Item.Material->SetVectorParameterValue(TEXT("EmissiveColor"), Item.Color);
+        if (Item.Texture) Item.Material->SetTextureParameterValue(TEXT("EmissiveTexture"), Item.Texture.Get());
     }
     return HDUE_OK;
 }

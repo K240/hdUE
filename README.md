@@ -200,7 +200,7 @@ Embedded `opdef:` images are also supported. Houdini extracts the original image
 
 ## MaterialX and Substrate
 
-The backend uses Substrate with Adaptive GBuffer, up to four closures and 128 bytes per pixel. Generic PBR materials use a Substrate Slab.
+The backend uses Substrate with Adaptive GBuffer, up to four closures and 128 bytes per pixel. Generic PBR materials use a Substrate Slab, including constant or textured `UsdPreviewSurface` emission.
 
 Prepared MaterialX rendering uses UE's editor-side Interchange importer to create native Substrate materials, followed by cook and staging. The runtime does not load USD or MaterialX importers. The usdview integration maps source materials to prepared native assets and applies supported public parameter edits.
 
@@ -267,7 +267,7 @@ Optical glass uses a local profile that selects meshes and supplies IOR, roughne
 
 The base ABI in `include/hdue/bridge.h` remains 96 bytes. It uses fixed-width POD fields, UTF-8 strings, opaque handles, and caller-owned buffers. UE, USD, STL objects, exceptions, and memory ownership do not cross the DLL boundary.
 
-Optional versioned extensions provide native assets, picking, material parameters, lighting/HDRI diagnostics, virtual-texture residency, depth, and viewport diagnostics. Calls validate versions, sizes, capacities, generations, and the owning thread. `include/hdue/lighting_api.h` adds batched light updates without changing the base ABI.
+Optional versioned extensions provide native assets, picking, material parameters, preview emission, lighting/HDRI diagnostics, virtual-texture residency, depth, and viewport diagnostics. Calls validate versions, sizes, capacities, generations, and the owning thread. `include/hdue/lighting_api.h` adds batched light updates without changing the base ABI.
 
 UE initializes once per process. Delegate destruction releases scene resources; process shutdown stops UE. GPU readbacks use fences. Completed images are returned without waiting synchronously for another Tick; stale generations are discarded. AOV maps pin immutable snapshots until Unmap. Color uses RGBA float and HDR output uses PFM. Shared GPU images remain a future optimization.
 

@@ -236,6 +236,19 @@ void submit(HdUEState& state) {
     batch.struct_size = sizeof(batch); batch.reset_scene = state.firstBatch;
     batch.meshes = meshes.data(); batch.mesh_count = uint32_t(meshes.size());
     batch.materials = materials.data(); batch.material_count = uint32_t(materials.size());
+    std::vector<HdueEmission> emissions;
+    for (const auto& material : materials) {
+        const auto& data = state.materials.at(material.id);
+        // Upserting a material resets its emission, so black needs no update.
+        if ((material.native_asset && *material.native_asset) || data.emissive == GfVec3f(0)) continue;
+        HdueEmission emission{}; emission.struct_size = sizeof(emission);
+        emission.material_id = data.id.c_str(); emission.texture_file = data.emissiveTexture.c_str();
+        for (int c = 0; c < 3; ++c) emission.color[c] = data.emissive[c];
+        emissions.push_back(emission);
+    }
+    const auto& emissionApi = state.backend->emission_api();
+    if (!emissions.empty() && !emissionApi.apply)
+        throw std::runtime_error("This scene requires the backend emission extension; build/cook/stage a current runtime.");
     const auto& lightingApi=state.backend->lighting_api();
     if(!lightingApi.upsert) for(const auto& light:extendedLights)
         if(light.type>HDUE_CAMERA_DISTANT_LIGHT || (light.texture_file && *light.texture_file))
@@ -246,6 +259,10 @@ void submit(HdUEState& state) {
         state.backend->require(state.backend->api().apply_scene(state.session, &batch), "apply_scene");
         for (const auto& id:state.removed) state.geometryRevisions.erase(id);
         for (const auto& mesh:meshes) if (!mesh.native_asset || !*mesh.native_asset) ++state.geometryRevisions[mesh.id];
+    }
+    if (!emissions.empty()) {
+        HdueEmissionBatch update{sizeof(HdueEmissionBatch), uint32_t(emissions.size()), emissions.data()};
+        state.backend->require(emissionApi.apply(state.session, &update), "apply_emission");
     }
     if(lightingApi.upsert && !extendedLights.empty()) {
         HdueLightBatch update{sizeof(HdueLightBatch),uint32_t(extendedLights.size()),extendedLights.data()};

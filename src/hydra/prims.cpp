@@ -218,6 +218,7 @@ public:
             data.metallic = value(get("metallic"), data.metallic);
             data.roughness = value(get("roughness"), data.roughness);
             data.opacity = value(get("opacity"), data.opacity);
+            data.emissive = value(get("emissiveColor"), data.emissive);
             // A connected texture replaces the constant, including our default
             // color. Only the UsdUVTexture scale multiplies it.
             const auto image = [&](const char* input, std::string& texture, GfVec3f& color) {
@@ -234,6 +235,7 @@ public:
                 color = GfVec3f(factor[0], factor[1], factor[2]);
             };
             image("diffuseColor", data.texture, data.color);
+            image("emissiveColor", data.emissiveTexture, data.emissive);
         }
         auto* state = static_cast<HdUEState*>(param);
         std::lock_guard lock(state->mutex);

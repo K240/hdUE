@@ -6,6 +6,7 @@
 #include "hdue/depth_api.h"
 #include "hdue/lighting_api.h"
 #include "hdue/surface_api.h"
+#include "hdue/emission_api.h"
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -26,6 +27,7 @@ public:
     const HdueDepthApi& depth_api() const { return depthApi_; }
     const HdueLightingApi& lighting_api() const { return lightingApi_; }
     const HdueSurfaceApi& surface_api() const { return surfaceApi_; }
+    const HdueEmissionApi& emission_api() const { return emissionApi_; }
     void initialize(const HdueInitDesc& desc);
     void shutdown();
     bool initialized() const { return initialized_; }
@@ -41,6 +43,7 @@ private:
     HdueDepthApi depthApi_{};
     HdueLightingApi lightingApi_{};
     HdueSurfaceApi surfaceApi_{};
+    HdueEmissionApi emissionApi_{};
     bool initialized_ = false;
 };
 

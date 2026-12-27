@@ -31,8 +31,8 @@ struct HdUEMeshData {
     std::shared_ptr<const HdUEPickMesh> pickMesh;
 };
 struct HdUEMaterialData {
-    std::string id, texture;
-    GfVec3f color{0.7f};
+    std::string id, texture, emissiveTexture;
+    GfVec3f color{0.7f}, emissive{0.f};
     float metallic = 0, roughness = 0.5f, opacity = 1;
 };
 struct HdUELightData {

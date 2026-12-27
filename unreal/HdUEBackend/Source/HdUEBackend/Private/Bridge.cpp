@@ -571,6 +571,17 @@ HdueResult HDUE_CALL UpsertLights(HdueSession Handle,const HdueLightBatch* Batch
     Runtime.Session->HasRequest=false; ReleaseResidency(Runtime.Session); Runtime.World->SetShouldTick(true);
     return HDUE_OK;
 }
+HdueResult HDUE_CALL ApplyEmission(HdueSession Handle, const HdueEmissionBatch* Batch) {
+    if (CheckReady() != HDUE_OK) return CheckReady();
+    if (!ValidSession(Handle) || !Batch) return HDUE_INVALID_ARGUMENT;
+    FString Error;
+    const auto Code = Runtime.Session->Scene->ApplyEmission(*Batch, Error);
+    if (Code != HDUE_OK) return Fail(Code, *Error);
+    Runtime.Session->HasRequest = false;
+    ReleaseResidency(Runtime.Session);
+    Runtime.Error.Empty();
+    return HDUE_OK;
+}
 HdueResult HDUE_CALL ApplySurface(HdueSession Handle, const HdueSurfaceBatch* Batch) {
     if (CheckReady() != HDUE_OK) return CheckReady();
     if (!ValidSession(Handle) || !Batch) return HDUE_INVALID_ARGUMENT;
@@ -749,6 +760,11 @@ extern "C" HDUE_EXPORT HdueResult HDUE_CALL hdue_get_lighting_api(uint32 Version
     if(!Api || Capacity<sizeof(*Api)) return HDUE_BUFFER_TOO_SMALL;
     if(Version!=HDUE_LIGHTING_ABI_VERSION) return HDUE_ABI_MISMATCH;
     *Api={sizeof(*Api),HDUE_LIGHTING_ABI_VERSION,UpsertLights,LightingStatus}; return HDUE_OK;
+}
+extern "C" HDUE_EXPORT HdueResult HDUE_CALL hdue_get_emission_api(uint32 Version, uint32 Capacity, HdueEmissionApi* Api) {
+    if (!Api || Capacity < sizeof(*Api)) return HDUE_BUFFER_TOO_SMALL;
+    if (Version != HDUE_EMISSION_ABI_VERSION) return HDUE_ABI_MISMATCH;
+    *Api = {sizeof(*Api), HDUE_EMISSION_ABI_VERSION, ApplyEmission}; return HDUE_OK;
 }
 extern "C" HDUE_EXPORT HdueResult HDUE_CALL hdue_get_surface_api(uint32 Version, uint32 Capacity, HdueSurfaceApi* Api) {
     if (!Api || Capacity < sizeof(*Api)) return HDUE_BUFFER_TOO_SMALL;
