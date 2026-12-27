@@ -1,7 +1,7 @@
 #include "Scene.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Engine/Texture2D.h"
-#include "ImageUtils.h"
+#include "Textures.h"
 #include "MaterialShared.h"
 #include "RHI.h"
 #include "RenderUtils.h"
@@ -75,8 +75,8 @@ HdueResult FHdueScene::ApplyEmission(const HdueEmissionBatch& Batch, FString& Er
         }
         FPrepared Item{UTF8_TO_TCHAR(D.material_id), Material, FLinearColor(D.color[0], D.color[1], D.color[2])};
         if (D.texture_file && *D.texture_file) {
-            Item.Texture.Reset(FImageUtils::ImportFileAsTexture2D(UTF8_TO_TCHAR(D.texture_file)));
-            if (!Item.Texture) { Error = TEXT("Failed to import emissive texture."); return HDUE_INVALID_ARGUMENT; }
+            Item.Texture = HdUELoadTextures({FHdueTextureRequest{UTF8_TO_TCHAR(D.texture_file)}})[0];
+            if (!Item.Texture) continue; // Reported by the texture status; stay black.
         }
         Prepared.Add(MoveTemp(Item));
     }
@@ -84,6 +84,60 @@ HdueResult FHdueScene::ApplyEmission(const HdueEmissionBatch& Batch, FString& Er
         Item.Material->SetVectorParameterValue(TEXT("EmissiveColor"), Item.Color);
         if (Item.Texture) Item.Material->SetTextureParameterValue(TEXT("EmissiveTexture"), Item.Texture.Get());
         SyncDoubleSided(Item.Id);
+    }
+    return HDUE_OK;
+}
+HdueResult FHdueScene::DescribeMaterials(const HduePreviewBatch& Batch, FString& Error) {
+    static const TCHAR* const Slots[HDUE_MAP_COUNT] = {TEXT("BaseColor"), TEXT("Emissive"), TEXT("Specular"), TEXT("Normal"), TEXT("Roughness"), TEXT("Metallic"), TEXT("Opacity")};
+    if (Batch.struct_size != sizeof(Batch) || (Batch.material_count && !Batch.materials)) { Error = TEXT("Invalid preview batch."); return HDUE_INVALID_ARGUMENT; }
+    TArray<FHdueTextureRequest> Requests;
+    for (uint32 I = 0; I < Batch.material_count; ++I) {
+        const auto& D = Batch.materials[I];
+        if (D.struct_size != sizeof(D) || !D.material_id || (D.flags & ~(HDUE_PREVIEW_VERTEX_COLOR | HDUE_PREVIEW_VERTEX_OPACITY)) || !FMath::IsFinite(D.opacity_threshold)) {
+            Error = TEXT("Invalid preview material."); return HDUE_INVALID_ARGUMENT;
+        }
+        for (uint32 Slot = 0; Slot < HDUE_MAP_COUNT; ++Slot) {
+            const auto& T = D.textures[Slot];
+            bool Finite = T.color_space <= HDUE_COLOR_SRGB && T.wrap_s <= HDUE_WRAP_CLAMP && T.wrap_t <= HDUE_WRAP_CLAMP && T.channel < 4;
+            for (int32 C = 0; C < 4; ++C) Finite &= FMath::IsFinite(T.scale[C]) && FMath::IsFinite(T.bias[C]);
+            for (int32 C = 0; C < 6; ++C) Finite &= FMath::IsFinite(T.uv[C]);
+            if (!Finite) { Error = FString::Printf(TEXT("Invalid %s texture of %s"), Slots[Slot], UTF8_TO_TCHAR(D.material_id)); return HDUE_INVALID_ARGUMENT; }
+            if (T.file && *T.file) Requests.Add({UTF8_TO_TCHAR(T.file), T.color_space, Slot >= HDUE_MAP_ROUGHNESS ? int32(T.channel) : INDEX_NONE});
+        }
+    }
+    const auto Loaded = HdUELoadTextures(Requests);
+    int32 Request = 0;
+    for (uint32 I = 0; I < Batch.material_count; ++I) {
+        const auto& D = Batch.materials[I];
+        FPreview Item;
+        Item.Parent = D.opacity_threshold > 0 ? TEXT("M_PreviewMapsMasked") : D.translucent ? TEXT("M_PreviewMapsTranslucent") : TEXT("M_PreviewMaps");
+        const bool HasOpacity = D.opacity_threshold > 0 || D.translucent;
+        const auto Vector = [&](const FString& Name, float X, float Y, float Z, float W) { Item.Vectors.Emplace(FName(Name), FLinearColor(X, Y, Z, W)); };
+        for (uint32 Slot = 0; Slot < HDUE_MAP_COUNT; ++Slot) {
+            const auto& T = D.textures[Slot]; const FString Name = Slots[Slot];
+            UTexture2D* Texture = T.file && *T.file ? Loaded[Request++].Get() : nullptr;
+            if (Slot == HDUE_MAP_OPACITY && !HasOpacity) continue;
+            // An unreadable normal map would tilt the surface; use the plain one.
+            const bool Missing = T.file && *T.file && !Texture;
+            const float Sign = Slot == HDUE_MAP_NORMAL ? -1.f : 1.f;   // UE's v points down
+            if (Missing && Slot == HDUE_MAP_NORMAL) { Vector(Name + TEXT("Scale"), 0, 0, 0, 0); Vector(Name + TEXT("Bias"), 0, 0, 1, 0); }
+            else { Vector(Name + TEXT("Scale"), T.scale[0], T.scale[1] * Sign, T.scale[2], T.scale[3]); Vector(Name + TEXT("Bias"), T.bias[0], T.bias[1] * Sign, T.bias[2], T.bias[3]); }
+            if (!Texture) continue;
+            Item.Textures.Emplace(FName(Name + TEXT("Texture")), TStrongObjectPtr<UTexture2D>(Texture));
+            // The mesh stores 1 - v, and images start at the top row.
+            const float* M = T.uv;
+            Vector(Name + TEXT("U"), M[0], -M[1], M[2] + M[1], 0);
+            Vector(Name + TEXT("V"), -M[3], M[4], 1 - M[5] - M[4], 0);
+            // Samplers are shared and repeat; clamp the coordinate itself.
+            const float X = .5f / Texture->GetSizeX(), Y = .5f / Texture->GetSizeY();
+            const bool S = T.wrap_s == HDUE_WRAP_CLAMP, V = T.wrap_t == HDUE_WRAP_CLAMP;
+            Vector(Name + TEXT("Minimum"), S ? X : -1e6f, V ? Y : -1e6f, 0, 0);
+            Vector(Name + TEXT("Maximum"), S ? 1 - X : 1e6f, V ? 1 - Y : 1e6f, 0, 0);
+        }
+        Item.Scalars.Emplace(TEXT("VertexColor"), D.flags & HDUE_PREVIEW_VERTEX_COLOR ? 1.f : 0.f);
+        if (HasOpacity) Item.Scalars.Emplace(TEXT("VertexOpacity"), D.flags & HDUE_PREVIEW_VERTEX_OPACITY ? 1.f : 0.f);
+        if (D.opacity_threshold > 0) Item.Scalars.Emplace(TEXT("OpacityThreshold"), D.opacity_threshold);
+        PendingMaterials.Add(UTF8_TO_TCHAR(D.material_id), MoveTemp(Item));
     }
     return HDUE_OK;
 }

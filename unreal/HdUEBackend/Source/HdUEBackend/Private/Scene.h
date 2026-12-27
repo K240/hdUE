@@ -5,6 +5,7 @@
 #include "hdue/surface_api.h"
 #include "hdue/emission_api.h"
 #include "hdue/geometry_api.h"
+#include "hdue/preview_api.h"
 #include "RenderCommandFence.h"
 #include "UObject/StrongObjectPtr.h"
 #include "NativeAssets.h"
@@ -30,6 +31,7 @@ public:
     HdueSurfaceStatus SurfaceStatus() const;
     HdueResult DescribeGeometry(const HdueGeometryBatch& Batch, FString& Error);
     HdueGeometryStatus GeometryStatus() const;
+    HdueResult DescribeMaterials(const HduePreviewBatch& Batch, FString& Error);
     bool SurfaceReady() const;
     TArray<TStrongObjectPtr<UTexture2D>> GatherVirtualTextures() const;
     bool HasRefractiveMaterials() const;
@@ -65,6 +67,13 @@ private:
         bool Instanced = false;
     };
     TMap<FString, FGeometry> PendingGeometry;
+    struct FPreview {
+        const TCHAR* Parent = nullptr;
+        TArray<TPair<FName, float>> Scalars;
+        TArray<TPair<FName, FLinearColor>> Vectors;
+        TArray<TPair<FName, TStrongObjectPtr<UTexture2D>>> Textures;
+    };
+    TMap<FString, FPreview> PendingMaterials;
     TMap<FString, uint64> StaticBytes;
     TMap<FString, TStrongObjectPtr<UStaticMesh>> MirroredMeshes;
     void SetInstances(AActor* Actor, const FGeometry& Geometry, const TFunctionRef<UStaticMesh*()>& Mirror);

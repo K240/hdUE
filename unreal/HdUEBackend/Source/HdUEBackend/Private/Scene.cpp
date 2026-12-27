@@ -17,6 +17,7 @@
 #include "MaterialShared.h"
 #include "RHI.h"
 #include "StaticGeometry.h"
+#include "Textures.h"
 #include "Async/ParallelFor.h"
 #include "Components/InstancedStaticMeshComponent.h"
 
@@ -178,6 +179,7 @@ bool FHdueScene::Apply(const HdueSceneBatch& Batch, FString& Error) {
         Error = TEXT("Missing scene batch data."); return false;
     }
     const auto Descriptions = MoveTemp(PendingGeometry); PendingGeometry.Reset();
+    const auto Previews = MoveTemp(PendingMaterials); PendingMaterials.Reset();
     // Validate all mesh array bounds before mutating the scene.
     for (uint32 Index = 0; Index < Batch.mesh_count; ++Index) {
         const auto& Mesh = Batch.meshes[Index];
@@ -206,6 +208,20 @@ bool FHdueScene::Apply(const HdueSceneBatch& Batch, FString& Error) {
     for (uint32 Index = 0; Index < Batch.removed_count; ++Index) {
         if (Batch.removed_ids[Index]) Remove(UTF8_TO_TCHAR(Batch.removed_ids[Index]));
     }
+    TArray<FHdueTextureRequest> TextureRequests; TextureRequests.Reserve(Batch.material_count);
+    TArray<int32> BaseTextures; BaseTextures.Init(INDEX_NONE, Batch.material_count);
+    for (uint32 Index = 0; Index < Batch.material_count; ++Index) {
+        const auto& Desc = Batch.materials[Index];
+        if (Desc.base_color_texture && *Desc.base_color_texture && !(Desc.native_asset && *Desc.native_asset))
+            BaseTextures[Index] = TextureRequests.Add({UTF8_TO_TCHAR(Desc.base_color_texture)});
+    }
+    const auto LoadedTextures = HdUELoadTextures(TextureRequests);
+    // Parameter edits keep the instance, and with it the mesh bindings.
+    const auto Instantiate = [&](const auto* Entry, UMaterialInterface* Parent) {
+        auto* Existing = Entry ? Cast<UMaterialInstanceDynamic>(Entry->Get()) : nullptr;
+        if (Existing && Existing->Parent == Parent) { Existing->ClearParameterValues(); return Existing; }
+        return UMaterialInstanceDynamic::Create(Parent, World);
+    };
     for (uint32 Index = 0; Index < Batch.material_count; ++Index) {
         const auto& Desc = Batch.materials[Index];
         if (!Desc.id) { Error = TEXT("Material has no ID."); return false; }
@@ -219,6 +235,17 @@ bool FHdueScene::Apply(const HdueSceneBatch& Batch, FString& Error) {
                 if (Existing && Existing->Parent==Material) { Existing->ClearParameterValues(); Material=Existing; }
                 else Material=UMaterialInstanceDynamic::Create(Material,World);
             }
+        } else if (const auto* Preview = Previews.Find(UTF8_TO_TCHAR(Desc.id))) {
+            const FString Name = Preview->Parent, Twin = Name + TEXT("DoubleSided");
+            auto* Parent = LoadObject<UMaterialInterface>(nullptr, *(TEXT("/Game/HdUE/") + Name + TEXT(".") + Name));
+            auto* TwinParent = LoadObject<UMaterialInterface>(nullptr, *(TEXT("/Game/HdUE/") + Twin + TEXT(".") + Twin));
+            if (!Parent || !TwinParent) { Error = TEXT("Preview material asset missing. Prepare/cook current content."); return false; }
+            auto* Instance = Instantiate(Materials.Find(UTF8_TO_TCHAR(Desc.id)), Parent);
+            for (const auto& P : Preview->Scalars) Instance->SetScalarParameterValue(P.Key, P.Value);
+            for (const auto& P : Preview->Vectors) Instance->SetVectorParameterValue(P.Key, P.Value);
+            for (const auto& P : Preview->Textures) Instance->SetTextureParameterValue(P.Key, P.Value.Get());
+            Material = Instance;
+            DoubleSided = Instantiate(DoubleSidedMaterials.Find(UTF8_TO_TCHAR(Desc.id)), TwinParent);
         } else {
             if (!FMath::IsFinite(Desc.base_color[3])) { Error = TEXT("Material opacity must be finite."); return false; }
             const float Opacity = FMath::Clamp(Desc.base_color[3], 0.f, 1.f);
@@ -227,23 +254,22 @@ bool FHdueScene::Apply(const HdueSceneBatch& Batch, FString& Error) {
                 : TEXT("/Game/HdUE/M_PreviewSurface.M_PreviewSurface");
             auto* Parent = LoadObject<UMaterialInterface>(nullptr, ParentPath);
             if (Parent) {
-                auto* Instance = UMaterialInstanceDynamic::Create(Parent, World);
+                auto* Instance = Instantiate(Materials.Find(UTF8_TO_TCHAR(Desc.id)), Parent);
                 Instance->SetVectorParameterValue(TEXT("BaseColor"), FLinearColor(Desc.base_color[0], Desc.base_color[1], Desc.base_color[2], Desc.base_color[3]));
                 Instance->SetScalarParameterValue(TEXT("Metallic"), FMath::Clamp(Desc.metallic, 0.f, 1.f));
                 Instance->SetScalarParameterValue(TEXT("Roughness"), FMath::Clamp(Desc.roughness, 0.f, 1.f));
                 if (Opacity < 1.f) Instance->SetScalarParameterValue(TEXT("Opacity"), Opacity);
-                if (Desc.base_color_texture && *Desc.base_color_texture) {
-                    UTexture2D* Texture = FImageUtils::ImportFileAsTexture2D(UTF8_TO_TCHAR(Desc.base_color_texture));
-                    if (!Texture) { Error = TEXT("Failed to import base color texture."); return false; }
-                    Instance->SetTextureParameterValue(TEXT("BaseColorTexture"), Texture);
-                }
+                // A file that cannot be read is reported in the texture status
+                // and leaves the constant color; it must not stop the scene.
+                if (BaseTextures[Index] != INDEX_NONE)
+                    if (auto* Texture = LoadedTextures[BaseTextures[Index]].Get()) Instance->SetTextureParameterValue(TEXT("BaseColorTexture"), Texture);
                 Material = Instance;
                 const TCHAR* TwinPath = Opacity < 1.f
                     ? TEXT("/Game/HdUE/M_PreviewSurfaceTranslucentDoubleSided.M_PreviewSurfaceTranslucentDoubleSided")
                     : TEXT("/Game/HdUE/M_PreviewSurfaceDoubleSided.M_PreviewSurfaceDoubleSided");
                 auto* TwinParent = LoadObject<UMaterialInterface>(nullptr, TwinPath);
                 if (!TwinParent) { Error = TEXT("Double-sided material asset missing. Prepare/cook current content."); return false; }
-                DoubleSided = UMaterialInstanceDynamic::Create(TwinParent, World);
+                DoubleSided = Instantiate(DoubleSidedMaterials.Find(UTF8_TO_TCHAR(Desc.id)), TwinParent);
             }
         }
         if (!Material) { Error = TEXT("Material asset missing. Prepare/cook content or check the native asset path."); return false; }
@@ -370,7 +396,9 @@ bool FHdueScene::Apply(const HdueSceneBatch& Batch, FString& Error) {
                     const FVector2f UV = Desc.uv ? FVector2f(Desc.uv[V * 2], Desc.uv[V * 2 + 1]) : FVector2f::ZeroVector;
                     NormalIds[C] = NormalOverlay->AppendElement(Normal);
                     UVIds[C] = UVOverlay->AppendElement(UV);
-                    ColorIds[C] = Colors->AppendElement(FVector4f(1.f, 0.f, 0.f, 1.f));
+                    const float* Color = Geometry && Geometry->ColorSource ? Geometry->ColorSource + V*4 : nullptr;
+                    ColorIds[C] = Colors->AppendElement(Color ? FVector4f(FMath::Sqrt(FMath::Clamp(Color[0],0.f,1.f)), FMath::Sqrt(FMath::Clamp(Color[1],0.f,1.f)),
+                        FMath::Sqrt(FMath::Clamp(Color[2],0.f,1.f)), FMath::Clamp(Color[3],0.f,1.f)) : FVector4f(1.f, 0.f, 0.f, 1.f));
                 }
                 NormalOverlay->SetTriangle(Triangle, NormalIds);
                 UVOverlay->SetTriangle(Triangle, UVIds);

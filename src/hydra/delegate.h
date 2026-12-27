@@ -1,12 +1,14 @@
 #pragma once
 #include "hdue/backend.hpp"
 #include "picking.h"
+#include "preview_material.h"
 #include "pxr/pxr.h"
 #include "pxr/imaging/hd/renderDelegate.h"
 #include "pxr/imaging/hd/renderBuffer.h"
 #include "pxr/base/gf/matrix4d.h"
 #include "pxr/base/gf/vec2f.h"
 #include "pxr/base/gf/vec3f.h"
+#include "pxr/base/gf/vec4f.h"
 #include <chrono>
 #include <map>
 #include <set>
@@ -24,6 +26,9 @@ struct HdUEMeshData {
     std::string id, material, scenePath, sceneAsset, bindingPath, sourceId;
     std::vector<GfVec3f> points, normals;
     std::vector<GfVec2f> uv;
+    // Linear color and opacity per corner, when the material reads them.
+    std::vector<GfVec4f> colors;
+    std::vector<HdUENote> notes;
     std::map<std::string, std::vector<float>> masks;
     std::map<std::string, std::string> maskErrors;
     std::vector<uint32_t> sourceCorners;
@@ -39,11 +44,7 @@ struct HdUEMeshData {
     // World transform of every instance, including the prototype transform.
     bool instanced = false;
     std::vector<GfMatrix4d> instances;
-};
-struct HdUEMaterialData {
-    std::string id, texture, emissiveTexture;
-    GfVec3f color{0.7f}, emissive{0.f};
-    float metallic = 0, roughness = 0.5f, opacity = 1;
+    std::vector<GfVec3f> instanceColors;
 };
 struct HdUELightData {
     std::string id;
@@ -75,6 +76,9 @@ struct HdUEState : HdRenderParam {
     struct Uploaded { uint32_t path = 0; bool baked = false; GfMatrix4d transform{1}; };
     std::map<std::string, Uploaded> uploaded;
     HdRenderIndex* renderIndex = nullptr;
+    // Findings that belong to neither a mesh nor a material, by prim path.
+    std::map<std::string, std::vector<HdUENote>> notes;
+    mutable std::string diagnostics; mutable uint64_t diagnosticsRevision = 0;
     std::set<std::string> dirtyMeshes, dirtyMaterials, dirtyLights, removed;
     HdRenderSettingsMap settings;
     std::shared_ptr<const VtDictionary> wetBindings = std::make_shared<const VtDictionary>();
@@ -109,8 +113,13 @@ struct HdUEState : HdRenderParam {
         const auto it = settings.find(TfToken(key));
         return it != settings.end() && it->second.IsHolding<T>() ? it->second.UncheckedGet<T>() : fallback;
     }
+    // Textures as the backend was last told to load them.
+    int textureResolution = -1; bool textureMipmaps = true;
+    HdueTextureStatus textureStatus{sizeof(HdueTextureStatus)};
     GfVec3d convert(const GfVec3d& point, bool direction = false) const;
 };
+
+std::string HdUEDiagnosticsJson(const HdUEState& state);
 
 class HDUE_HYDRA_API HdUERenderBuffer final : public HdRenderBuffer {
 public:
@@ -161,6 +170,7 @@ public:
     HdBprim* CreateFallbackBprim(const TfToken&) override;
     void DestroyBprim(HdBprim*) override;
     void CommitResources(HdChangeTracker*) override {}
+    TfTokenVector GetMaterialRenderContexts() const override;
     HdAovDescriptor GetDefaultAovDescriptor(const TfToken&) const override;
     HdRenderSettingDescriptorList GetRenderSettingDescriptors() const override;
     void SetRenderSetting(const TfToken&, const VtValue&) override;

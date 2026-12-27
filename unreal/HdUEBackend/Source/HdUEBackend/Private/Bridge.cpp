@@ -9,6 +9,7 @@
 #include "UELibraryAPI.h"
 #undef UELIBRARY_DLL_EXPORT
 #include "Scene.h"
+#include "Textures.h"
 #include "VirtualTextureResidency.h"
 #include "NativePicking.h"
 #include "hdue/material_api.h"
@@ -587,6 +588,21 @@ HdueResult HDUE_CALL DescribeGeometry(HdueSession Handle, const HdueGeometryBatc
     if (!ValidSession(Handle) || !Batch) return HDUE_INVALID_ARGUMENT;
     return Runtime.Session->Scene->DescribeGeometry(*Batch, Runtime.Error);
 }
+HdueResult HDUE_CALL DescribeMaterials(HdueSession Handle, const HduePreviewBatch* Batch) {
+    if (CheckReady() != HDUE_OK) return CheckReady();
+    if (!ValidSession(Handle) || !Batch) return HDUE_INVALID_ARGUMENT;
+    return Runtime.Session->Scene->DescribeMaterials(*Batch, Runtime.Error);
+}
+HdueResult HDUE_CALL ConfigureTextures(const HdueTextureOptions* Options) {
+    if (CheckReady() != HDUE_OK) return CheckReady();
+    if (!Options || Options->struct_size != sizeof(*Options) || Options->reserved || Options->max_resolution > 16384 || Options->mipmaps > 1) return HDUE_INVALID_ARGUMENT;
+    HdUEConfigureTextures(*Options); return HDUE_OK;
+}
+HdueResult HDUE_CALL TextureStatus(HdueTextureStatus* Status) {
+    if (CheckReady() != HDUE_OK) return CheckReady();
+    if (!Status || Status->struct_size != sizeof(*Status)) return HDUE_INVALID_ARGUMENT;
+    HdUETextureStatus(*Status); return HDUE_OK;
+}
 HdueResult HDUE_CALL GeometryStatus(HdueSession Handle, HdueGeometryStatus* Status) {
     if (CheckReady() != HDUE_OK) return CheckReady();
     if (!ValidSession(Handle) || !Status || Status->struct_size != sizeof(*Status)) return HDUE_INVALID_ARGUMENT;
@@ -780,6 +796,11 @@ extern "C" HDUE_EXPORT HdueResult HDUE_CALL hdue_get_geometry_api(uint32 Version
     if (!Api || Capacity < sizeof(*Api)) return HDUE_BUFFER_TOO_SMALL;
     if (Version != HDUE_GEOMETRY_ABI_VERSION) return HDUE_ABI_MISMATCH;
     *Api = {sizeof(*Api), HDUE_GEOMETRY_ABI_VERSION, DescribeGeometry, GeometryStatus}; return HDUE_OK;
+}
+extern "C" HDUE_EXPORT HdueResult HDUE_CALL hdue_get_preview_api(uint32 Version, uint32 Capacity, HduePreviewApi* Api) {
+    if (!Api || Capacity < sizeof(*Api)) return HDUE_BUFFER_TOO_SMALL;
+    if (Version != HDUE_PREVIEW_ABI_VERSION) return HDUE_ABI_MISMATCH;
+    *Api = {sizeof(*Api), HDUE_PREVIEW_ABI_VERSION, DescribeMaterials, ConfigureTextures, TextureStatus}; return HDUE_OK;
 }
 extern "C" HDUE_EXPORT HdueResult HDUE_CALL hdue_get_surface_api(uint32 Version, uint32 Capacity, HdueSurfaceApi* Api) {
     if (!Api || Capacity < sizeof(*Api)) return HDUE_BUFFER_TOO_SMALL;

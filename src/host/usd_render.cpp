@@ -181,6 +181,7 @@ std::vector<float> render(HdEngine& engine, HdRenderIndex* index, HdTaskSharedPt
     if (gpuMemory) metrics << *gpuMemory; else metrics << "null";
     metrics << "}";
     metrics.flush();
+    std::ofstream(options.output / "diagnostics.json", std::ios::binary) << stat<std::string>(stats, "diagnostics", "{}");
     std::cout << label << ": " << elapsed << " s, samples=" << samples << '\n';
     return pixels;
 }
@@ -194,7 +195,6 @@ void cycle(HdRendererPlugin* plugin, const Options& options, uint32_t cycleIndex
     const auto stage = UsdStage::Open(utf8(options.input));
     check(bool(stage), "Cannot open USD stage");
     stage->SetEditTarget(stage->GetSessionLayer());
-    for (const auto& prim : stage->Traverse()) check(!prim.IsA<UsdGeomPointInstancer>(), "Point instancing is outside this initial delegate");
     check(stage->GetPrimAtPath(SdfPath(options.camera)).IsA<UsdGeomCamera>(), "A perspective USD camera is required");
     HdRenderSettingsMap settings;
     const auto prepared=readRendererSettings(options.rendererSettings);

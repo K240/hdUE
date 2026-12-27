@@ -41,6 +41,10 @@ typedef struct HdueViewportMaterials {
 /* Version 1. Replace the complete prepared-material binding set atomically.
  * Stale sessions and invalid batches leave existing settings untouched. */
 HDUE_VIEWPORT_EXPORT HdueResult HDUE_CALL hdue_set_viewport_materials(const HdueViewportMaterials* materials);
+/* UTF-8 JSON: {"statistics": {...}, "findings": {"counts": {...}, "items":
+ * [{"path", "code", "message"}]}}. Findings list approximations and
+ * unsupported input. Call with zero capacity for the size with terminator. */
+HDUE_VIEWPORT_EXPORT HdueResult HDUE_CALL hdue_get_viewport_report(char* text, uint64_t capacity, uint64_t* required);
 typedef struct HdueViewportWet {
     const char* prim_path;
     const char* variant_asset;

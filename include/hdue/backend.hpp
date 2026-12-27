@@ -8,6 +8,7 @@
 #include "hdue/surface_api.h"
 #include "hdue/emission_api.h"
 #include "hdue/geometry_api.h"
+#include "hdue/preview_api.h"
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -30,6 +31,7 @@ public:
     const HdueSurfaceApi& surface_api() const { return surfaceApi_; }
     const HdueEmissionApi& emission_api() const { return emissionApi_; }
     const HdueGeometryApi& geometry_api() const { return geometryApi_; }
+    const HduePreviewApi& preview_api() const { return previewApi_; }
     void initialize(const HdueInitDesc& desc);
     void shutdown();
     bool initialized() const { return initialized_; }
@@ -40,6 +42,7 @@ private:
     HdueApi api_{};
     HdueNativePickApi nativePickApi_{};
     HdueMaterialApi materialApi_{};
+    HduePreviewApi previewApi_{};
     HdueResidencyApi residencyApi_{};
     HdueAssetApi assetApi_{};
     HdueDepthApi depthApi_{};

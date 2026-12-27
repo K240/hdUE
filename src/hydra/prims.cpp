@@ -14,6 +14,7 @@
 #include "mesh_normals.h"
 #include "surface_settings.h"
 #include "wet_mask.h"
+#include "instancer.h"
 #include "pxr/base/tf/getenv.h"
 #include "pxr/imaging/hd/renderIndex.h"
 
@@ -63,6 +64,7 @@ public:
     void Sync(HdSceneDelegate* delegate, HdRenderParam* param, HdDirtyBits* bits, const TfToken&) override {
         auto* state = static_cast<HdUEState*>(param);
         state->syncing();
+        _UpdateInstancer(delegate, bits);
         HdUEMeshData mesh;
         mesh.id = GetId().GetString();
         mesh.sourceId = mesh.id;
@@ -97,7 +99,6 @@ public:
                     if (mesh.normals[i].GetLengthSq()<1e-12f) mesh.normals[i]=smooth[i];
             } catch (const std::invalid_argument& error) { TF_RUNTIME_ERROR("%s at %s",error.what(),GetId().GetText()); return; }
         }
-        mesh.uv = expanded<GfVec2f>(delegate, GetId(), TfToken("st"), triangles, parameters, util, HdTypeFloatVec2);
         std::shared_ptr<const VtDictionary> selectedBindings;
         { std::lock_guard lock(state->mutex); selectedBindings=state->wetBindings; }
         const auto& wetBindings=*selectedBindings;
@@ -117,30 +118,120 @@ public:
             catch (const std::invalid_argument& error) { mesh.maskErrors[name]=name+": "+error.what(); }
         }
         if (TfGetenvBool("HDUE_TRACE_SCENE",false)) TF_STATUS("hdUE wet sync %s scene=%s requested=%zu masks=%zu",GetId().GetText(),mesh.scenePath.c_str(),maskNames.size(),mesh.masks.size());
-        std::lock_guard lock(state->mutex);
-        if (mesh.material.empty() && mesh.sceneAsset.empty()) {
-            HdUEMaterialData material;
-            material.id = mesh.id + ".displayColor";
+        // A binding whose target Hydra does not know falls back as well.
+        if (!mesh.material.empty() && !delegate->GetRenderIndex().GetSprim(HdPrimTypeTokens->material, SdfPath(mesh.material))) {
+            mesh.notes.push_back({"material-missing", "binds " + mesh.material + ", which has no surface the renderer can read; its display color is used."});
+            mesh.material.clear();
+        }
+        std::string instanceColor;
+        if (!GetInstancerId().IsEmpty()) {
+            HdInstancer::_SyncInstancerAndParents(delegate->GetRenderIndex(), GetInstancerId());
+            mesh.instanced = true;
+            if (auto* instancer = dynamic_cast<HdUEInstancer*>(delegate->GetRenderIndex().GetInstancer(GetInstancerId()))) {
+                instanceColor = HdTokens->displayColor.GetString();
+                if (!mesh.material.empty()) { std::lock_guard lock(state->mutex); const auto it = state->materials.find(mesh.material); instanceColor = it == state->materials.end() ? "" : it->second.colorPrimvar; }
+                // A color on the prototype is the stronger opinion.
+                if (!instanceColor.empty()) for (int i = 0; i < HdInterpolationCount; ++i)
+                    for (const auto& p : delegate->GetPrimvarDescriptors(GetId(), HdInterpolation(i))) if (p.name == instanceColor && i != HdInterpolationInstance) { instanceColor.clear(); break; }
+                auto result = instancer->instances(GetId(), instanceColor);
+                mesh.instances = std::move(result.transforms); mesh.instanceColors = std::move(result.colors);
+                const auto shears = [](const GfMatrix4d& m) {
+                    const GfVec3d x = m.GetRow3(0), y = m.GetRow3(1), z = m.GetRow3(2); const double a = x.GetLength(), b = y.GetLength(), c = z.GetLength();
+                    return std::abs(GfDot(x, y)) > 1e-3 * a * b || std::abs(GfDot(y, z)) > 1e-3 * b * c || std::abs(GfDot(x, z)) > 1e-3 * a * c;
+                };
+                // The prototype's own transform goes to the instances, or to
+                // the vertices when a scaled instance would shear it.
+                const auto& local = mesh.transform; size_t sheared = 0;
+                if (!std::any_of(mesh.instances.begin(), mesh.instances.end(), [&](const auto& m) { return shears(local * m); })) {
+                    for (auto& m : mesh.instances) m = local * m;
+                    mesh.transform = GfMatrix4d(1);
+                } else sheared = size_t(std::count_if(mesh.instances.begin(), mesh.instances.end(), shears));
+                if (sheared) mesh.notes.push_back({"instance-shear", std::to_string(sheared) + " instances are sheared, which Unreal instances cannot represent; the shear is dropped. Avoid nonuniform scale above a rotation."});
+            }
+        }
+        // Without a material, the display primvars are the material.
+        const bool unbound = mesh.material.empty() && mesh.sceneAsset.empty();
+        HdUEMaterialData display;
+        if (unbound) {
+            display.id = mesh.material = mesh.id + ".displayColor"; display.source = "displayColor";
             const auto color = value(delegate->Get(GetId(), HdTokens->displayColor), VtVec3fArray());
-            if (!color.empty()) material.color = color[0];
             const auto opacity = value(delegate->Get(GetId(), HdTokens->displayOpacity), VtFloatArray());
-            if (!opacity.empty()) {
-                // The generic ABI carries one opacity per material. Constant
-                // primvars (and identical values in other domains) are exact.
-                if (!std::all_of(opacity.begin(), opacity.end(), [&](float a) { return a == opacity[0]; }))
-                    TF_WARN("Varying displayOpacity is unsupported at %s; using its first value", GetId().GetText());
-                if (std::isfinite(opacity[0])) material.opacity = std::clamp(opacity[0], 0.f, 1.f);
-            }
-            mesh.material = material.id;
-            const auto previous = state->materials.find(material.id);
-            if (previous == state->materials.end() || previous->second.color != material.color || previous->second.opacity != material.opacity) {
-                state->materials[material.id] = material;
-                state->dirtyMaterials.insert(material.id);
-            }
+            const auto varies = [](const auto& array) { return std::any_of(array.begin(), array.end(), [&](const auto& v) { return v != array[0]; }); };
+            if (!color.empty()) display.color = color[0];
+            if (!opacity.empty() && std::isfinite(opacity[0])) display.opacity = std::clamp(opacity[0], 0.f, 1.f);
+            if (varies(color) || !mesh.instanceColors.empty()) { display.colorPrimvar = HdTokens->displayColor.GetString(); display.color = GfVec3f(1); display.maps = true; }
+            if (varies(opacity)) { display.vertexOpacity = display.maps = true; display.opacity = 1; }
+            display.translucent = display.vertexOpacity || display.opacity < 1;
+            HdUEFillConstants(display);
         }
         std::vector<HdUEMeshData> parts;
         try { parts = HdUEPartitionSubsets(std::move(mesh), topology, parameters); }
         catch (const std::invalid_argument& error) { TF_RUNTIME_ERROR("%s at %s", error.what(), GetId().GetText()); return; }
+        // Corner values by primvar name; subsets may ask for different ones.
+        std::map<std::string, std::vector<GfVec2f>> uvs;
+        std::map<std::string, std::vector<GfVec3f>> colors;
+        std::vector<float> opacities;
+        const auto corners = [](const HdUEMeshData& part, const auto& source) {
+            if (part.sourceCorners.empty()) return source;
+            auto result = source; result.clear();
+            if (!source.empty()) for (const auto corner : part.sourceCorners) result.push_back(source[corner]);
+            return result;
+        };
+        const auto readUV = [&](const std::string& name) -> const std::vector<GfVec2f>& {
+            const auto [entry, added] = uvs.try_emplace(name);
+            if (added) entry->second = expanded<GfVec2f>(delegate, GetId(), TfToken(name), triangles, parameters, util, HdTypeFloatVec2);
+            return entry->second;
+        };
+        const auto otherUV = [&]() -> std::string {
+            for (int i = 0; i < HdInterpolationCount; ++i) for (const auto& p : delegate->GetPrimvarDescriptors(GetId(), HdInterpolation(i)))
+                if (p.role == HdPrimvarRoleTokens->textureCoordinate && !readUV(p.name.GetString()).empty()) return p.name.GetString();
+            return "";
+        };
+        for (auto& part : parts) {
+            if (!part.sceneAsset.empty()) continue;
+            std::string uvName = "st", colorName; bool opacity = false, textured = false;
+            if (unbound && part.material == display.id) { colorName = display.colorPrimvar; opacity = display.vertexOpacity; }
+            else {
+                std::lock_guard lock(state->mutex);
+                if (const auto it = state->materials.find(part.material); it != state->materials.end()) {
+                    uvName = it->second.uvPrimvar; colorName = it->second.colorPrimvar; opacity = it->second.vertexOpacity;
+                    for (const auto& texture : it->second.textures) textured |= !texture.file.empty();
+                }
+            }
+            const auto* uv = &readUV(uvName);
+            if (uv->empty()) {
+                const std::string fallback = uvName != "st" && !readUV("st").empty() ? "st" : otherUV();
+                if (!fallback.empty()) uv = &readUV(fallback);
+                if (textured) part.notes.push_back({"uv-missing", "has no UV primvar '" + uvName + "'" + (fallback.empty() ? "; its images show a single texel." : "; '" + fallback + "' is used.")});
+            }
+            part.uv = corners(part, *uv);
+            if (colorName.empty() && !opacity) continue;
+            part.colors.assign(part.points.size(), GfVec4f(1));
+            if (!colorName.empty() && part.instanceColors.empty()) {
+                const auto [entry, added] = colors.try_emplace(colorName);
+                if (added) {
+                    entry->second = expanded<GfVec3f>(delegate, GetId(), TfToken(colorName), triangles, parameters, util, HdTypeFloatVec3);
+                    if (entry->second.empty()) for (const auto& c : expanded<GfVec4f>(delegate, GetId(), TfToken(colorName), triangles, parameters, util, HdTypeFloatVec4))
+                        entry->second.push_back(GfVec3f(c[0], c[1], c[2]));
+                }
+                const auto values = corners(part, entry->second);
+                if (values.size() == part.colors.size()) for (size_t i = 0; i < values.size(); ++i) for (int c = 0; c < 3; ++c) part.colors[i][c] = values[i][c];
+                else part.notes.push_back({"color-missing", "has no color primvar '" + colorName + "', which its material reads; white is used."});
+            }
+            if (opacity) {
+                if (opacities.empty()) opacities = expanded<float>(delegate, GetId(), HdTokens->displayOpacity, triangles, parameters, util, HdTypeFloat);
+                const auto values = corners(part, opacities);
+                if (values.size() == part.colors.size()) for (size_t i = 0; i < values.size(); ++i) part.colors[i][3] = values[i];
+            }
+        }
+        std::lock_guard lock(state->mutex);
+        if (unbound) {
+            const auto previous = state->materials.find(display.id);
+            if (previous == state->materials.end() || previous->second.color != display.color || previous->second.opacity != display.opacity ||
+                previous->second.colorPrimvar != display.colorPrimvar || previous->second.vertexOpacity != display.vertexOpacity) {
+                state->materials[display.id] = display; state->dirtyMaterials.insert(display.id); ++state->revision;
+            }
+        }
         std::set<std::string> current;
         for (auto& part : parts) {
             const auto previous = state->meshes.find(part.id);
@@ -148,10 +239,10 @@ public:
             const bool samePoints = known && previous->second.points == part.points;
             if (samePoints) part.pickMesh = previous->second.pickMesh;
             part.deforming = known && (previous->second.deforming || (!samePoints && previous->second.points.size() == part.points.size()));
-            part.geometryDirty = !known || previous->second.geometryDirty || !samePoints || previous->second.normals != part.normals || previous->second.uv != part.uv;
+            part.geometryDirty = !known || previous->second.geometryDirty || !samePoints || previous->second.normals != part.normals || previous->second.uv != part.uv || previous->second.colors != part.colors;
             const bool onlyNativeBounds = previous != state->meshes.end() && !part.sceneAsset.empty() &&
                 previous->second.sceneAsset==part.sceneAsset && previous->second.transform==part.transform && previous->second.visible==part.visible;
-            const bool meshChanged = !onlyNativeBounds && (previous == state->meshes.end() || part.geometryDirty || previous->second.instances != part.instances ||
+            const bool meshChanged = !onlyNativeBounds && (previous == state->meshes.end() || part.geometryDirty || previous->second.instances != part.instances || previous->second.instanceColors != part.instanceColors ||
                 previous->second.instanced != part.instanced || previous->second.transform != part.transform ||
                 previous->second.material != part.material || previous->second.visible != part.visible || previous->second.sceneAsset != part.sceneAsset ||
                 previous->second.doubleSided != part.doubleSided);
@@ -213,39 +304,17 @@ public:
     HdDirtyBits GetInitialDirtyBitsMask() const override { return AllDirty; }
     void Sync(HdSceneDelegate* delegate, HdRenderParam* param, HdDirtyBits* bits) override {
         static_cast<HdUEState*>(param)->syncing();
-        HdUEMaterialData data; data.id = GetId().GetString();
-        const auto resource = delegate->GetMaterialResource(GetId());
-        HdMaterialNetwork2 network;
-        if (resource.IsHolding<HdMaterialNetwork2>()) network = resource.UncheckedGet<HdMaterialNetwork2>();
-        else if (resource.IsHolding<HdMaterialNetworkMap>()) network = HdConvertToHdMaterialNetwork2(resource.UncheckedGet<HdMaterialNetworkMap>());
-        for (const auto& [path, node] : network.nodes) {
-            if (node.nodeTypeId != TfToken("UsdPreviewSurface")) continue;
-            const auto get = [&](const char* name) { const auto it = node.parameters.find(TfToken(name)); return it == node.parameters.end() ? VtValue() : it->second; };
-            data.color = value(get("diffuseColor"), data.color);
-            data.metallic = value(get("metallic"), data.metallic);
-            data.roughness = value(get("roughness"), data.roughness);
-            data.opacity = value(get("opacity"), data.opacity);
-            data.emissive = value(get("emissiveColor"), data.emissive);
-            // A connected texture replaces the constant, including our default
-            // color. Only the UsdUVTexture scale multiplies it.
-            const auto image = [&](const char* input, std::string& texture, GfVec3f& color) {
-                const auto connection = node.inputConnections.find(TfToken(input));
-                if (connection == node.inputConnections.end() || connection->second.empty()) return;
-                const auto upstream = network.nodes.find(connection->second.front().upstreamNode);
-                if (upstream == network.nodes.end()) return;
-                const auto file = upstream->second.parameters.find(TfToken("file"));
-                if (file == upstream->second.parameters.end() || !file->second.IsHolding<SdfAssetPath>()) return;
-                const auto& asset = file->second.UncheckedGet<SdfAssetPath>();
-                texture = asset.GetResolvedPath().empty() ? asset.GetAssetPath() : asset.GetResolvedPath();
-                const auto scale = upstream->second.parameters.find(TfToken("scale"));
-                const auto factor = scale == upstream->second.parameters.end() ? GfVec4f(1) : value(scale->second, GfVec4f(1));
-                color = GfVec3f(factor[0], factor[1], factor[2]);
-            };
-            image("diffuseColor", data.texture, data.color);
-            image("emissiveColor", data.emissiveTexture, data.emissive);
-        }
+        const auto data = HdUEReadMaterial(GetId().GetString(), delegate->GetMaterialResource(GetId()));
         auto* state = static_cast<HdUEState*>(param);
         std::lock_guard lock(state->mutex);
+        const auto old = state->materials.find(data.id);
+        // Meshes choose their UV set and colors by the material.
+        if (old != state->materials.end() && state->renderIndex && (old->second.uvPrimvar != data.uvPrimvar ||
+            old->second.colorPrimvar != data.colorPrimvar || old->second.vertexOpacity != data.vertexOpacity)) {
+            std::set<std::string> users;
+            for (const auto& [id, mesh] : state->meshes) if (mesh.material == data.id) users.insert(mesh.sourceId);
+            for (const auto& id : users) state->renderIndex->GetChangeTracker().MarkRprimDirty(SdfPath(id), HdChangeTracker::DirtyPrimvar);
+        }
         state->materials[data.id] = data; state->dirtyMaterials.insert(data.id); ++state->revision;
         *bits = Clean;
     }

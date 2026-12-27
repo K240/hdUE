@@ -20,9 +20,9 @@ inline std::vector<HdUEMeshData> HdUEPartitionSubsets(
     HdUEMeshData prototype;
     prototype.id=mesh.id; prototype.material=mesh.material; prototype.scenePath=mesh.scenePath;
     prototype.sceneAsset=mesh.sceneAsset; prototype.transform=mesh.transform; prototype.visible=mesh.visible;
-    prototype.bindingPath=mesh.bindingPath; prototype.maskErrors=mesh.maskErrors;
+    prototype.bindingPath=mesh.bindingPath; prototype.maskErrors=mesh.maskErrors; prototype.notes=mesh.notes;
     prototype.sourceId=mesh.sourceId; prototype.doubleSided=mesh.doubleSided;
-    prototype.instanced=mesh.instanced; prototype.instances=mesh.instances;
+    prototype.instanced=mesh.instanced; prototype.instances=mesh.instances; prototype.instanceColors=mesh.instanceColors;
     std::vector<HdUEMeshData> parts{prototype};
     for (const auto& subset : topology.GetGeomSubsets()) {
         if (subset.type != HdGeomSubset::TypeFaceSet || subset.materialId.IsEmpty()) continue;

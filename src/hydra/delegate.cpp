@@ -1,6 +1,7 @@
 #include "delegate.h"
 #include "depth.h"
 #include "surface_settings.h"
+#include "instancer.h"
 #include "pxr/imaging/hd/renderPass.h"
 #include "pxr/imaging/hd/renderIndex.h"
 #include "pxr/imaging/hd/rprim.h"
@@ -121,12 +122,27 @@ void submit(HdUEState& state) {
     for (const auto& [id, held] : state.uploaded) if (state.meshes.count(id) &&
         ((held.path != HdUEDynamicMesh) == (wetIds.count(id) != 0) || (held.path == HdUEDynamicMesh && !state.meshes.at(id).deforming)) &&
         held.path != HdUENativeMesh) state.dirtyMeshes.insert(id);
+    const auto& previewApi = state.backend->preview_api();
+    std::vector<HduePreviewMaterial> previews;
     nativeMaterials.reserve(state.dirtyMaterials.size());
     for (const auto& id : state.dirtyMaterials) {
         const auto& data = state.materials.at(id);
         nativeMaterials.push_back(asset(state, "nativeMaterialAssets", id));
+        const bool maps = data.maps && nativeMaterials.back().empty();
+        if (maps) {
+            if (!previewApi.describe) throw std::runtime_error("This scene requires the backend preview material extension; build/cook/stage a current runtime.");
+            HduePreviewMaterial preview{}; preview.struct_size = sizeof(preview); preview.material_id = data.id.c_str();
+            preview.flags = (data.colorPrimvar.empty() ? 0u : HDUE_PREVIEW_VERTEX_COLOR) | (data.vertexOpacity ? HDUE_PREVIEW_VERTEX_OPACITY : 0u);
+            preview.opacity_threshold = data.opacityThreshold; preview.translucent = data.translucent;
+            for (int slot = 0; slot < HDUE_MAP_COUNT; ++slot) {
+                const auto& in = data.textures[slot]; auto& out = preview.textures[slot];
+                out.file = in.file.c_str(); out.color_space = in.space; out.wrap_s = in.wrapS; out.wrap_t = in.wrapT; out.channel = in.channel;
+                std::copy(in.scale.begin(), in.scale.end(), out.scale); std::copy(in.bias.begin(), in.bias.end(), out.bias); std::copy(in.uv.begin(), in.uv.end(), out.uv);
+            }
+            previews.push_back(preview);
+        }
         HdueMaterialDesc desc{};
-        desc.id = data.id.c_str(); desc.native_asset = nativeMaterials.back().c_str(); desc.base_color_texture = data.texture.c_str();
+        desc.id = data.id.c_str(); desc.native_asset = nativeMaterials.back().c_str(); desc.base_color_texture = maps ? "" : data.texture.c_str();
         for (int i = 0; i < 3; ++i) desc.base_color[i] = data.color[i];
         desc.base_color[3] = data.opacity; desc.metallic = data.metallic; desc.roughness = data.roughness;
         materials.push_back(desc);
@@ -147,6 +163,7 @@ void submit(HdUEState& state) {
     }
     const auto& geometryApi = state.backend->geometry_api();
     const bool cached = geometryApi.describe && state.setting<bool>("staticMeshes", true);
+    if (!cached) for (const auto* data : items) if (data->instanced) throw std::runtime_error("Instances require staticMeshes and a backend with the geometry extension.");
     GfMatrix4d basis(1);
     for (int r = 0; r < 3; ++r) { GfVec3d e(0); e[r] = 1; const auto v = state.convert(e); for (int c = 0; c < 3; ++c) basis[r][c] = v[c]; }
     const auto basisInverse = basis.GetInverse();
@@ -163,7 +180,7 @@ void submit(HdUEState& state) {
                 data.instanced ? HdUEInstancedMesh : HdUEStaticMesh;
             // UE composes translation, rotation and scale. Any other transform,
             // and a mirrored one, has to be applied to the vertices.
-            out.baked = !data.instanced && out.path != HdUENativeMesh && (out.path == HdUEDynamicMesh || !HdUERigid(data.transform));
+            out.baked = data.instanced ? data.transform != GfMatrix4d(1) : out.path != HdUENativeMesh && (out.path == HdUEDynamicMesh || !HdUERigid(data.transform));
             out.keep = cached && old != state.uploaded.end() && !data.geometryDirty && old->second.path == out.path && old->second.baked == out.baked &&
                 (out.path == HdUEStaticMesh || out.path == HdUEInstancedMesh) && (!out.baked || old->second.transform == data.transform);
             const auto placement = out.path == HdUENativeMesh || !(out.baked || data.instanced) ? toUnreal(data.transform) : GfMatrix4d(1);
@@ -210,7 +227,9 @@ void submit(HdUEState& state) {
         if (cached && in.path != HdUENativeMesh) {
             HdueGeometry geometry{}; geometry.struct_size = sizeof(geometry); geometry.id = desc.id;
             geometry.flags = (in.path == HdUEDynamicMesh ? HDUE_GEOMETRY_DYNAMIC : 0u) | (in.keep ? HDUE_GEOMETRY_KEEP : 0u);
-            if (data.instanced) { static const double none = 0; geometry.instances = in.instances.empty() ? &none : in.instances.data(); geometry.instance_count = uint32_t(data.instances.size()); }
+            geometry.colors = in.keep || data.colors.size() != data.points.size() || data.colors.empty() ? nullptr : data.colors[0].data();
+            if (data.instanced) { static const double none = 0; geometry.instances = in.instances.empty() ? &none : in.instances.data(); geometry.instance_count = uint32_t(data.instances.size());
+                if (!data.instanceColors.empty() && data.instanceColors.size() == data.instances.size()) geometry.instance_colors = data.instanceColors[0].data(); }
             geometries.push_back(geometry);
         }
         if (TfGetenvBool("HDUE_TRACE_SCENE", false)) TF_STATUS("hdUE mesh %s material=%s path=%u keep=%d vertices=%u", desc.id, desc.material_id, in.path, in.keep, desc.vertex_count);
@@ -302,7 +321,7 @@ void submit(HdUEState& state) {
     for (const auto& material : materials) {
         const auto& data = state.materials.at(material.id);
         // Upserting a material resets its emission, so black needs no update.
-        if ((material.native_asset && *material.native_asset) || data.emissive == GfVec3f(0)) continue;
+        if ((material.native_asset && *material.native_asset) || data.maps || data.emissive == GfVec3f(0)) continue;
         HdueEmission emission{}; emission.struct_size = sizeof(emission);
         emission.material_id = data.id.c_str(); emission.texture_file = data.emissiveTexture.c_str();
         for (int c = 0; c < 3; ++c) emission.color[c] = data.emissive[c];
@@ -321,6 +340,17 @@ void submit(HdUEState& state) {
         if (!geometries.empty()) {
             HdueGeometryBatch description{sizeof(HdueGeometryBatch), uint32_t(geometries.size()), geometries.data()};
             state.backend->require(geometryApi.describe(state.session, &description), "describe_geometry");
+        }
+        const int resolution = std::clamp(state.setting<int>("textureMaxResolution", 0), 0, 16384);
+        const bool mipmaps = state.setting<bool>("textureMipmaps", true);
+        if (previewApi.configure_textures && (resolution != state.textureResolution || mipmaps != state.textureMipmaps)) {
+            const HdueTextureOptions options{sizeof(HdueTextureOptions), uint32_t(resolution), mipmaps, 0};
+            state.backend->require(previewApi.configure_textures(&options), "configure_textures");
+            state.textureResolution = resolution; state.textureMipmaps = mipmaps;
+        }
+        if (!previews.empty()) {
+            const HduePreviewBatch description{sizeof(HduePreviewBatch), uint32_t(previews.size()), previews.data()};
+            state.backend->require(previewApi.describe(state.session, &description), "describe_materials");
         }
         state.backend->require(state.backend->api().apply_scene(state.session, &batch), "apply_scene");
         if (batch.reset_scene) state.uploaded.clear();
@@ -389,6 +419,7 @@ void submit(HdUEState& state) {
         state.backend->require(surfaceApi.apply(state.session,&surface),"apply_surface_effects");
         state.backend->require(surfaceApi.get_status(state.session,&state.surfaceStatus),"surface_status");
     }
+    if (previewApi.get_texture_status) state.backend->require(previewApi.get_texture_status(&state.textureStatus), "texture_status");
     state.submittedNativeLights = state.nativeAssets.lights;
     ++state.sceneSubmissions;
     state.dirtyMeshes.clear(); state.dirtyMaterials.clear(); state.dirtyLights.clear(); state.removed.clear();
@@ -607,7 +638,7 @@ const TfTokenVector& HdUERenderDelegate::GetSupportedBprimTypes() const { static
 HdRenderPassSharedPtr HdUERenderDelegate::CreateRenderPass(HdRenderIndex* index, const HdRprimCollection& collection) {
     state_->renderIndex=index; return std::make_shared<Pass>(index, collection, state_);
 }
-HdInstancer* HdUERenderDelegate::CreateInstancer(HdSceneDelegate*, const SdfPath&) { TF_RUNTIME_ERROR("Instancing is not implemented in the initial hdUE delegate"); return nullptr; }
+HdInstancer* HdUERenderDelegate::CreateInstancer(HdSceneDelegate* delegate, const SdfPath& id) { return new HdUEInstancer(delegate, id); }
 void HdUERenderDelegate::DestroyInstancer(HdInstancer* p) { delete p; }
 HdRprim* HdUERenderDelegate::CreateRprim(const TfToken& type, const SdfPath& id) { return type == HdPrimTypeTokens->mesh ? HdUECreateMesh(id) : nullptr; }
 void HdUERenderDelegate::DestroyRprim(HdRprim* p) { delete p; }
@@ -629,6 +660,9 @@ HdBprim* HdUERenderDelegate::CreateBprim(const TfToken& type, const SdfPath& id)
 }
 HdBprim* HdUERenderDelegate::CreateFallbackBprim(const TfToken& type) { return CreateBprim(type, SdfPath::EmptyPath()); }
 void HdUERenderDelegate::DestroyBprim(HdBprim* p) { delete p; }
+// The preview surface is the portable description, so it wins. A MaterialX
+// surface is only approximated when there is none.
+TfTokenVector HdUERenderDelegate::GetMaterialRenderContexts() const { return {TfToken(), TfToken("mtlx")}; }
 HdAovDescriptor HdUERenderDelegate::GetDefaultAovDescriptor(const TfToken& name) const {
     if(name==HdAovTokens->color) return HdAovDescriptor(HdFormatFloat32Vec4,false,VtValue(GfVec4f(0)));
 #if defined(HDUE_HOUDINI)
@@ -641,6 +675,8 @@ HdRenderSettingDescriptorList HdUERenderDelegate::GetRenderSettingDescriptors() 
     {"Samples per pixel", TfToken("samplesPerPixel"), VtValue(64)},
     {"Warmup frames", TfToken("warmupFrames"), VtValue(16)}, {"Lumen", TfToken("lumenEnabled"), VtValue(true)},
     {"Viewer light intensity", TfToken("viewerLightIntensity"), VtValue(4.f)},
+    {"Maximum texture resolution (0: file size)", TfToken("textureMaxResolution"), VtValue(0)},
+    {"Texture mipmaps", TfToken("textureMipmaps"), VtValue(true)},
     {"Environment cube resolution",TfToken("domeResolution"),VtValue(512)} }; }
 void HdUERenderDelegate::SetRenderSetting(const TfToken& key, const VtValue& value) {
     if(key.GetString().starts_with("hdUE:")) { SetRenderSetting(TfToken(key.GetString().substr(5)),value); return; }
@@ -685,7 +721,7 @@ void HdUERenderDelegate::SetRenderSetting(const TfToken& key, const VtValue& val
         for (const auto& [id, light] : state_->lights) if (!light.viewer) state_->dirtyLights.insert(id);
         ++state_->revision;
     }
-    if (key == TfToken("nativeMaterialAssets")) {
+    if (key == TfToken("nativeMaterialAssets") || key == TfToken("textureMaxResolution") || key == TfToken("textureMipmaps")) {
         for (const auto& [id, v] : state_->materials) state_->dirtyMaterials.insert(id);
         ++state_->revision;
     }
@@ -703,10 +739,14 @@ VtDictionary HdUERenderDelegate::GetRenderStats() const {
     if (state_->session && state_->backend->surface_api().get_status)
         state_->backend->surface_api().get_status(state_->session,&state_->surfaceStatus);
     if (state_->session && residencyApi.get_status) residencyApi.get_status(state_->session, &residency);
+    if (state_->diagnosticsRevision != state_->submittedRevision) {
+        state_->diagnostics = HdUEDiagnosticsJson(*state_); state_->diagnosticsRevision = state_->submittedRevision;
+    }
     VtDictionary nativeAssetIds;
-    int triangles = 0;
+    int triangles = 0; uint64_t instances = 0, instancedTriangles = 0;
     for (const auto& [id, mesh] : state_->meshes) {
         triangles += int(mesh.points.size() / 3);
+        if (mesh.instanced) { instances += mesh.instances.size(); instancedTriangles += mesh.instances.size() * (mesh.points.size() / 3); }
         if (!mesh.sceneAsset.empty()) nativeAssetIds[mesh.scenePath]=VtValue(id);
     }
     int translucentMaterials = 0;
@@ -754,6 +794,11 @@ VtDictionary HdUERenderDelegate::GetRenderStats() const {
         {"meshes", VtValue(int(state_->meshes.size()))}, {"materials", VtValue(int(state_->materials.size()))}, {"lights", VtValue(int(state_->lights.size()))},
         {"sceneLights", VtValue(sceneLights)}, {"viewerLights", VtValue(state_->viewerLights)}, {"autoLightActive", VtValue(state_->autoLightActive)},
         {"triangles", VtValue(triangles)}, {"frameId", VtValue(state_->lastFrame.frame_id)}, {"completedSamples", VtValue(int(state_->lastFrame.completed_samples))},
+        {"instances", VtValue(instances)}, {"instancedTriangles", VtValue(instancedTriangles)},
+        {"textures", VtValue(int(state_->textureStatus.textures))}, {"textureBytes", VtValue(state_->textureStatus.bytes)},
+        {"textureRequests", VtValue(int(state_->textureStatus.requests))}, {"textureCacheHits", VtValue(int(state_->textureStatus.cache_hits))},
+        {"textureFailures", VtValue(int(state_->textureStatus.failed))}, {"textureFailure", VtValue(std::string(state_->textureStatus.failure))},
+        {"diagnostics", VtValue(state_->diagnostics)},
         {"timeSyncMs", VtValue(state_->timings.sync)}, {"timeConvertMs", VtValue(state_->timings.convert)},
         {"timeApplyMs", VtValue(state_->timings.apply)}, {"timeWaitMs", VtValue(state_->timings.wait)},
         {"requestToFrameMs", VtValue(state_->lastFrame.request_to_frame_ms)}, {"readbackMs", VtValue(state_->lastFrame.readback_ms)} };
@@ -846,12 +891,15 @@ bool HdUERenderDelegate::InvokeCommand(const TfToken& command, const HdCommandAr
         }
     }
     for (const auto& [id, mesh] : state_->meshes) {
-        if (!mesh.visible || mesh.points.empty() || !asset(*state_, "nativeMeshAssets", id).empty() || std::abs(mesh.transform.GetDeterminant()) < 1e-20) continue;
+        if (!mesh.visible || mesh.points.empty() || !asset(*state_, "nativeMeshAssets", id).empty() ) continue;
         const auto material = asset(*state_, "nativeMaterialAssets", mesh.material);
         // Native materials own their culling; USD sidedness selects the generic one.
         const bool twoSided = material.empty() ? mesh.doubleSided && mesh.sceneAsset.empty() :
             (state_->pickMaterialFlags.at(material) & HDUE_PICK_MATERIAL_TWO_SIDED) != 0;
-        const auto inverse = mesh.transform.GetInverse();
+        for (size_t instance = 0; instance < (mesh.instanced ? mesh.instances.size() : 1); ++instance) {
+        const auto transform = mesh.instanced ? mesh.transform * mesh.instances[instance] : mesh.transform;
+        if (std::abs(transform.GetDeterminant()) < 1e-20) continue;
+        const auto inverse = transform.GetInverse();
         // Preserve the ray parameter through nonuniform/negative scale.
         const GfRay local(inverse.Transform(origin), inverse.TransformDir(direction));
         HdUEPickHit hit;
@@ -863,6 +911,7 @@ bool HdUERenderDelegate::InvokeCommand(const TfToken& command, const HdCommandAr
         normal = inverse.GetTranspose().TransformDir(normal).GetNormalized();
         if (twoSided && GfDot(normal, direction) > 0) normal = -normal;
         store(mesh.scenePath, point, normal, hit.distance, mesh.sceneAsset.empty() ? "usd" : "ue-asset-bounds");
+        }
     }
     return true;
 }

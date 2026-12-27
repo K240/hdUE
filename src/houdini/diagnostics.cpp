@@ -87,6 +87,26 @@ extern "C" HDUE_VIEWPORT_EXPORT HdueResult HDUE_CALL hdue_set_viewport_options(c
     Delegate->SetRenderSetting(TfToken("timeSeconds"),VtValue(options->time_seconds));
     return HDUE_OK;
 }
+extern "C" HDUE_VIEWPORT_EXPORT HdueResult HDUE_CALL hdue_get_viewport_report(char* text, uint64_t capacity, uint64_t* required) {
+    if (!required || (capacity && !text)) return HDUE_INVALID_ARGUMENT;
+    if (!Viewport.lock() || !Delegate) return HDUE_PENDING;
+    using namespace PXR_NS;
+    std::string out = "{\"statistics\": {"; bool comma = false; std::string findings = "{}";
+    for (const auto& [name, value] : Delegate->GetRenderStats()) {
+        if (name == "diagnostics") { if (!value.Get<std::string>().empty()) findings = value.Get<std::string>(); continue; }
+        std::string number;
+        if (value.IsHolding<bool>()) number = value.UncheckedGet<bool>() ? "true" : "false";
+        else if (value.IsHolding<int>()) number = std::to_string(value.UncheckedGet<int>());
+        else if (value.IsHolding<uint64_t>()) number = std::to_string(value.UncheckedGet<uint64_t>());
+        else if (value.IsHolding<double>() && std::isfinite(value.UncheckedGet<double>())) number = std::to_string(value.UncheckedGet<double>());
+        else continue;
+        out += (comma ? ", \"" : "\"") + name + "\": " + number; comma = true;
+    }
+    out += "}, \"findings\": " + findings + "}";
+    *required = out.size() + 1;
+    if (capacity < *required) return HDUE_BUFFER_TOO_SMALL;
+    std::memcpy(text, out.c_str(), out.size() + 1); return HDUE_OK;
+}
 extern "C" HDUE_VIEWPORT_EXPORT HdueResult HDUE_CALL hdue_get_viewport_status(HdueViewportStatus* status) {
     if (!status || status->struct_size!=sizeof(*status)) return HDUE_INVALID_ARGUMENT;
     HdueViewportStatus out{}; out.struct_size=sizeof(out);
