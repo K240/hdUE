@@ -17,7 +17,8 @@ typedef struct HdueViewOptions {
     uint32_t max_reflection_bounces;
     /* Zero selects 8, or 16 with refraction. */
     uint32_t path_tracing_bounces;
-    uint32_t reserved;
+    /* Of the indirect light; Unreal uses 1. Up to 16. */
+    float lighting_update_speed;
 } HdueViewOptions;
 typedef struct HdueViewApi {
     uint32_t struct_size, abi_version;

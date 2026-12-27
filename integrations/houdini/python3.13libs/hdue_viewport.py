@@ -34,6 +34,7 @@ class Viewport:
         self.library=C.CDLL(str(Path(plugin).resolve()),winmode=0x1100)
         self.get=self.library.hdue_get_viewport_status; self.get.argtypes=[C.POINTER(Status)]; self.get.restype=Result
         self.set=self.library.hdue_set_viewport_options; self.set.argtypes=[C.POINTER(Options)]; self.set.restype=Result
+        self.set_setting=self.library.hdue_set_viewport_setting; self.set_setting.argtypes=[C.c_char_p,C.c_char_p]; self.set_setting.restype=Result
         self.set_materials=self.library.hdue_set_viewport_materials
         self.set_materials.argtypes=[C.POINTER(Materials)]; self.set_materials.restype=Result
         self.set_surfaces=getattr(self.library,'hdue_set_viewport_surfaces',None)
@@ -80,6 +81,14 @@ class Viewport:
         code=self.set(C.byref(options))
         if code==1: return False
         self.runtime.check(code,'viewport options')
+        return True
+
+    def settings(self,values):
+        for name,value in values:
+            text=str(int(value)) if isinstance(value,bool) else str(value)
+            code=self.set_setting(name.encode(),text.encode('utf-8'))
+            if code==1: return False
+            self.runtime.check(code,'viewport setting '+name)
         return True
 
     def pixels(self,status,require_converged=True):

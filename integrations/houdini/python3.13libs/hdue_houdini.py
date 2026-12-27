@@ -154,8 +154,9 @@ class Host:
                                 self.material_problem(str(error),state['session'])
                         options=(state['session'],node.evalParm('hdue_mode')=='pathtraced',node.evalParm('hdue_samples'),
                                  UsdGeom.GetStageMetersPerUnit(stage),UsdGeom.GetStageUpAxis(stage)=='Z',hou.frame()/hou.fps())
-                        if options!=self.last_options and self.api.options(*options[1:]):
-                            self.last_options=options; scene_viewer().curViewport().draw()
+                        values=control_values(node)
+                        if (options,values)!=self.last_options and self.api.settings(values) and self.api.options(*options[1:]):
+                            self.last_options=(options,values); scene_viewer().curViewport().draw()
             elif self.prepared_output.node is not None:
                 self.prepared_output.close()
             self.runtime.tick()
@@ -324,7 +325,7 @@ def configure_live_preparation(node):
 # for new nodes, label, help, menu. A saved node without one keeps its look.
 CONTROLS=(
     ('hdue_light_model','lightModel','String','karma','Light units','karmaはKarmaと同じ明るさ。hdUEは以前のhdUEで調整したシーン用。',(('karma','Karma'),('hdue','hdUE (legacy)'))),
-    ('hdue_warmup','warmupFrames','Int',32,'Lumen frames','1枚に重ねるLumenのフレーム数。増やすと揺れと粗さが減り、時間が延びる。',(1,512)),
+    ('hdue_warmup','warmupFrames','Int',16,'Lumen frames','1枚に重ねるLumenのフレーム数。増やすと揺れと粗さが減り、時間が延びる。書き出しは32〜64が目安。',(1,512)),
     ('hdue_gather','finalGatherQuality','Float',1.,'Final gather quality','間接光の細かさ。まだらが出るときに2〜4へ上げる。',(.25,8)),
     ('hdue_reflection','reflectionQuality','Float',1.,'Reflection quality','反射の細かさ。',(.25,4)),
     ('hdue_scene_lighting','sceneLightingQuality','Float',1.,'Lumen scene lighting quality','間接光の元になる面の明るさの精度。',(.25,4)),
@@ -338,8 +339,26 @@ CONTROLS=(
     ('hdue_light_groups','lightGroups','String','','Light groups','灯ごとの出力。例: key=/lights/sun;dome=/lights/dome 。C_key、C_dome、C_emissionが出る。',None),
 )
 
-def add_controls(group):
+def control_values(node):
+    # What nodes saved before a control existed always rendered with.
+    return tuple((setting,(bool(node.evalParm(name)) if kind=='Bool' else node.evalParm(name)) if node.parm(name) else 'hdue' if setting=='lightModel' else default)
+                 for name,setting,kind,default,*_ in CONTROLS)
+
+def _upstream_render(stage):
+    # Camera and size of the scene's own render settings, such as Karma's.
+    chosen=stage.GetMetadata('renderSettingsPrimPath') if stage.HasAuthoredMetadata('renderSettingsPrimPath') else ''
+    prims=[stage.GetPrimAtPath(chosen)] if chosen else []
+    prims+=[p for p in stage.Traverse() if p.IsA(UsdRender.Settings) and str(p.GetPath())!='/Render/hdUE']
+    for prim in prims:
+        if not prim or not prim.IsA(UsdRender.Settings): continue
+        settings=UsdRender.Settings(prim); cameras=settings.GetCameraRel().GetTargets()
+        return tuple(settings.GetResolutionAttr().Get()),str(cameras[0]) if cameras else ''
+    return (2048,1080),''   # USD's own default
+
+def add_controls(group,stage,light_model):
+    resolution,camera=_upstream_render(stage)
     for name,setting,kind,default,label,help_,choice in CONTROLS:
+        if setting=='lightModel': default=light_model
         if kind=='Bool': parm=hou.ToggleParmTemplate(name,label,default_value=default)
         elif kind=='String':
             parm=hou.StringParmTemplate(name,label,1,default_value=(default,),menu_items=tuple(c[0] for c in choice or ()),menu_labels=tuple(c[1] for c in choice or ()))
@@ -349,12 +368,12 @@ def add_controls(group):
         parm.setHelp(help_); group.append(parm)
     parm=hou.StringParmTemplate('hdue_picture','Output picture',1,default_value=('$HIP/render/$HIPNAME.$F4.exr',),string_type=hou.stringParmType.FileReference)
     parm.setHelp('huskで書き出す画像。scripts/Render-Husk.ps1 -Settings /Render/hdUE で使う。'); group.append(parm)
-    parm=hou.StringParmTemplate('hdue_camera','Output camera',1,default_value=('',))
+    parm=hou.StringParmTemplate('hdue_camera','Output camera',1,default_value=(camera,))
     parm.setHelp('huskで使うカメラのパス。空なら最初に見つかったカメラ。'); group.append(parm)
-    parm=hou.IntParmTemplate('hdue_resolution','Output resolution',2,default_value=(1920,1080),min=1)
-    parm.setHelp('huskで書き出す大きさ。ビューポートとは無関係。'); group.append(parm)
+    parm=hou.IntParmTemplate('hdue_resolution','Output resolution',2,default_value=resolution,min=1)
+    parm.setHelp('書き出す大きさ。縦横比はビューポートのカメラ枠にも使われる。初期値は上流のRenderSettings。'); group.append(parm)
 
-def settings_node(input_node,metadata=None):
+def settings_node(input_node,metadata=None,light_model='karma'):
     from hdue_op_textures import prepare_stage
     prepare_stage(input_node.stage())
     if metadata is None:
@@ -378,7 +397,7 @@ def settings_node(input_node,metadata=None):
     retry.setScriptCallback('import hdue_houdini; hdue_houdini._host.live_substrate.retry()')
     retry.setScriptCallbackLanguage(hou.scriptLanguage.Python); group.append(retry)
     group.append(hou.StringParmTemplate('hdue_source_axis','Input up axis',1,default_value=(str(metadata['upaxis']).upper(),),menu_items=('Y','Z'),menu_labels=('Y','Z')))
-    add_controls(group)
+    add_controls(group,input_node.stage(),light_model)
     group.append(hou.FloatParmTemplate('hdue_source_units','Input meters per unit',1,default_value=(metadata['metersperunit'],),min=1e-9))
     node.setParmTemplateGroup(group)
     normalize=node.createNode('pythonscript','normalize_to_solaris')
@@ -507,6 +526,7 @@ def cook(node):
     settings=UsdRender.Settings.Define(stage,'/Render/hdUE'); owner=node.parent()
     color=UsdRender.Var.Define(stage,'/Render/Vars/color')
     color.CreateDataTypeAttr('color4f'); color.CreateSourceNameAttr('color'); color.CreateSourceTypeAttr('raw')
+    color.GetPrim().CreateAttribute('driver:parameters:aov:name',Sdf.ValueTypeNames.String).Set('C')   # husk needs a name
     product=UsdRender.Product.Define(stage,'/Render/hdUE_product')
     product.CreateProductTypeAttr('raster')
     if not product.GetProductNameAttr().Get():   # keep what a settings node upstream chose
@@ -540,7 +560,8 @@ def open_usd(path):
     source.parm('filepath1').set(str(Path(path).resolve()))
     file_stage=Usd.Stage.Open(str(Path(path).resolve()),Usd.Stage.LoadNone)
     node=settings_node(source,{'metersperunit':UsdGeom.GetStageMetersPerUnit(file_stage),
-                               'upaxis':str(UsdGeom.GetStageUpAxis(file_stage)).lower()})
+                               'upaxis':str(UsdGeom.GetStageUpAxis(file_stage)).lower()},
+                       light_model=os.environ.get('HDUE_LIGHT_MODEL') or 'hdue')   # scenes tuned with this launcher
     node.setDisplayFlag(True); node.setCurrent(True,clear_all_selected=True)
     stage.layoutChildren()
     viewer=scene_viewer(); viewer.setPwd(stage)

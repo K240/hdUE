@@ -136,7 +136,7 @@ struct FRuntime {
     TSharedPtr<FSession, ESPMode::ThreadSafe> Session;
 };
 FRuntime Runtime;
-HdueViewOptions ViewOptions{sizeof(HdueViewOptions), 0, 1, 1, 1, 1, 20000, 1, 0, 0};
+HdueViewOptions ViewOptions{sizeof(HdueViewOptions), 0, 1, 1, 1, 1, 20000, 1, 0, 1};
 IRendererModule& Renderer() { return FModuleManager::GetModuleChecked<IRendererModule>(TEXT("Renderer")); }
 
 HdueResult Fail(HdueResult Code, const TCHAR* Message) {
@@ -379,6 +379,8 @@ void Draw(const TSharedPtr<FSession, ESPMode::ThreadSafe>& Session) {
     View->FinalPostProcessSettings.LumenSceneLightingQuality = ViewOptions.scene_lighting_quality;
     View->FinalPostProcessSettings.LumenSceneDetail = ViewOptions.scene_detail;
     View->FinalPostProcessSettings.LumenMaxTraceDistance = ViewOptions.max_trace_distance_cm;
+    View->FinalPostProcessSettings.LumenSceneLightingUpdateSpeed = ViewOptions.lighting_update_speed;
+    View->FinalPostProcessSettings.LumenFinalGatherLightingUpdateSpeed = FMath::Min(ViewOptions.lighting_update_speed, 4.f);
     View->FinalPostProcessSettings.LumenMaxReflectionBounces = ViewOptions.max_reflection_bounces;
     View->FinalPostProcessSettings.LumenFrontLayerTranslucencyReflections = true;
     View->EndFinalPostprocessSettings(Options);
@@ -815,8 +817,8 @@ extern "C" HDUE_EXPORT HdueResult HDUE_CALL hdue_get_geometry_api(uint32 Version
 }
 HdueResult HDUE_CALL ConfigureView(const HdueViewOptions* Options) {
     if (CheckOwner() != HDUE_OK) return HDUE_WRONG_THREAD;
-    if (!Options || Options->struct_size != sizeof(*Options) || Options->reserved) return HDUE_INVALID_ARGUMENT;
-    for (const float Value : {Options->final_gather_quality, Options->reflection_quality, Options->scene_lighting_quality, Options->scene_detail, Options->max_trace_distance_cm})
+    if (!Options || Options->struct_size != sizeof(*Options)) return HDUE_INVALID_ARGUMENT;
+    for (const float Value : {Options->final_gather_quality, Options->reflection_quality, Options->scene_lighting_quality, Options->scene_detail, Options->max_trace_distance_cm, Options->lighting_update_speed})
         if (!FMath::IsFinite(Value) || Value <= 0) return HDUE_INVALID_ARGUMENT;
     ViewOptions = *Options; return HDUE_OK;
 }

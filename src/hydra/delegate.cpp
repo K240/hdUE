@@ -462,6 +462,9 @@ class Pass final : public HdRenderPass {
     // Light groups follow the color image: first the scene without lights
     // (emission), then every group, from which that image is subtracted.
     size_t stage_ = 0, groupCount_ = 0;
+    // Lumen gathers bounces over many frames, also from one picture to the next.
+    // Files start with frames nobody sees, or the first pictures were darker.
+    bool settling_ = false, settled_ = false;
     bool failed_ = false;       // only where this delegate runs Unreal itself
     std::vector<float> emission_;
     struct Group { std::string name; std::vector<std::string> lights; HdUERenderBuffer* buffer = nullptr; };
@@ -475,7 +478,7 @@ class Pass final : public HdRenderPass {
         for (const auto& [id, light] : s.lights) s.dirtyLights.insert(id);
         ++s.revision; submit(s);
     }
-    static void configureView(HdUEState& s) {
+    static void configureView(HdUEState& s, bool settling) {
         const auto& api = s.backend->view_api(); if (!api.configure) return;
         const auto number = [&](const char* key, double fallback) { return s.setting<double>(key, double(s.setting<float>(key, float(fallback)))); };
         HdueViewOptions o{}; o.struct_size = sizeof(o); o.coverage_alpha = s.setting<bool>("transparentBackground", false);
@@ -483,6 +486,7 @@ class Pass final : public HdRenderPass {
         o.scene_lighting_quality = float(number("sceneLightingQuality", 1)); o.scene_detail = float(number("sceneDetail", 1));
         o.max_trace_distance_cm = float(number("maxTraceDistance", 200) * 100); o.max_reflection_bounces = uint32_t(std::clamp(s.setting<int>("maxReflectionBounces", 1), 1, 64));
         o.path_tracing_bounces = uint32_t(std::clamp(s.setting<int>("pathTracingBounces", 0), 0, 64));
+        o.lighting_update_speed = settling ? 16.f : 1.f;
         s.backend->require(api.configure(&o), "configure_view (Lumen quality values must be above zero)");
     }
 public:
@@ -493,7 +497,7 @@ public:
         if (const auto error=state_->setting<std::string>("wetValidationError", ""); !error.empty())
             return converged_ && state_->error==error;
         if (!state_->setting<bool>("materialGraphValid",true)) return true;
-        return converged_ && stage_ >= groupCount_ && !state_->lightFilterActive && settingsVersion_==state_->requestSettingsRevision && state_->submittedRevision==state_->revision;
+        return converged_ && !settling_ && stage_ >= groupCount_ && !state_->lightFilterActive && settingsVersion_==state_->requestSettingsRevision && state_->submittedRevision==state_->revision;
     }
     void _Execute(const HdRenderPassStateSharedPtr& pass, const TfTokenVector&) override {
         // husk pauses between its calls; many Unreal frames make one image.
@@ -609,9 +613,10 @@ public:
                             value=HdUEProjectDepth(value,projection_,centimetersPerUnit_);
 #endif
                         }
-                        if (!stage_) depth->publish(frame,std::move(depthPixels));
+                        if (!stage_ && !settling_) depth->publish(frame,std::move(depthPixels));
                     }
-                    if (!stage_) buffer->publish(frame, std::move(pixels));
+                    if (settling_) {}
+                    else if (!stage_) buffer->publish(frame, std::move(pixels));
                     else if (frame.converged && stage_ <= groups.size()) {
                         if (stage_ == 1) emission_ = pixels;
                         else if (emission_.size() == pixels.size()) for (size_t i = 0; i < pixels.size(); ++i) if (i % 4 != 3) pixels[i] = std::max(0.f, pixels[i] - emission_[i]);
@@ -622,11 +627,12 @@ public:
                 }
             } else if (result != HDUE_PENDING && result != HDUE_OK) s.backend->require(result, "poll_frame");
             converged_ = s.lastFrame.frame_id && s.lastFrame.converged;
+            const bool settledNow = settling_ && converged_;
             const bool settingsChanged = settingsVersion != settingsVersion_;
             const bool cameraChanged = view != view_ || projection != projection_;
             bool needsRequest = changed || settingsChanged || cameraChanged;
             bool nextGroup = false;
-            if (retryGroup && !needsRequest) needsRequest = nextGroup = true;
+            if ((retryGroup || settledNow) && !needsRequest) needsRequest = nextGroup = true;
             else if (needsRequest && stage_) { stage_ = 0; filter(s, nullptr); }
             else if (!needsRequest && converged_ && stage_ < groups.size()) { filter(s, &groups[stage_++]); needsRequest = nextGroup = true; }
             else if (!needsRequest && converged_ && s.lightFilterActive) filter(s, nullptr);
@@ -637,6 +643,10 @@ public:
                 ++s.coalescedCameraUpdates;
                 converged_ = false;
             } else if (needsRequest) {
+                if (settledNow) settled_ = true;
+                else if (nextGroup && !retryGroup) settled_ = false;
+                const int settle = alone && s.setting<std::string>("renderMode", "realtime") != "pathtraced" ? s.setting<int>("settleFrames", 64) : 0;
+                settling_ = settle > 0 && !settled_;
                 HdueRenderRequest request{};
                 request.struct_size = sizeof(request); request.generation = s.generation+1;
                 request.mode = s.setting<std::string>("renderMode", "realtime") == "pathtraced" ? HDUE_PATH_TRACED : HDUE_REALTIME;
@@ -659,7 +669,8 @@ public:
                 if (pass->GetCamera() && (pass->GetCamera()->GetProjection() != HdCamera::Perspective ||
                     pass->GetCamera()->GetHorizontalApertureOffset() != 0 || pass->GetCamera()->GetVerticalApertureOffset() != 0))
                     throw std::runtime_error("This initial hdUE supports centered perspective cameras");
-                configureView(s);
+                if (settling_) request.warmup_frames = uint32_t(settle);
+                configureView(s, settling_);
                 const auto requestStart = std::chrono::steady_clock::now();
                 const auto requested=s.backend->api().request_render(s.session, &request);
                 if(requested==HDUE_PENDING) {
@@ -777,11 +788,13 @@ HdAovDescriptor HdUERenderDelegate::GetDefaultAovDescriptor(const TfToken& name)
 HdRenderSettingDescriptorList HdUERenderDelegate::GetRenderSettingDescriptors() const { return {
     {"Render mode", TfToken("renderMode"), VtValue(std::string("realtime"))},
     {"Samples per pixel", TfToken("samplesPerPixel"), VtValue(64)},
+    {"Settling frames before the first picture of a file render", TfToken("settleFrames"), VtValue(64)},
     {"Warmup frames", TfToken("warmupFrames"), VtValue(16)}, {"Lumen", TfToken("lumenEnabled"), VtValue(true)},
     {"Viewer light intensity", TfToken("viewerLightIntensity"), VtValue(4.f)},
     {"Maximum texture resolution (0: file size)", TfToken("textureMaxResolution"), VtValue(0)},
     {"Texture mipmaps", TfToken("textureMipmaps"), VtValue(true)},
     {"Transparent background", TfToken("transparentBackground"), VtValue(false)},
+    {"Light groups", TfToken("lightGroups"), VtValue(std::string())},
     {"Light units (hdue or karma)", TfToken("lightModel"), VtValue(TfGetenv("HDUE_LIGHT_MODEL", "hdue"))},
     {"Final gather quality", TfToken("finalGatherQuality"), VtValue(1.f)}, {"Reflection quality", TfToken("reflectionQuality"), VtValue(1.f)},
     {"Lumen scene lighting quality", TfToken("sceneLightingQuality"), VtValue(1.f)}, {"Lumen scene detail", TfToken("sceneDetail"), VtValue(1.f)},
@@ -815,7 +828,7 @@ void HdUERenderDelegate::SetRenderSetting(const TfToken& key, const VtValue& val
         if (key==TfToken("surfaceEffects") && TfGetenvBool("HDUE_TRACE_SCENE",false))
             TF_STATUS("hdUE wet settings: renderIndex=%p rprims=%zu",state_->renderIndex,state_->renderIndex?state_->renderIndex->GetRprimIds().size():0);
     }
-    if (key==TfToken("renderMode") || key==TfToken("samplesPerPixel") || key==TfToken("warmupFrames") ||
+    if (key==TfToken("renderMode") || key==TfToken("samplesPerPixel") || key==TfToken("warmupFrames") || key==TfToken("settleFrames") ||
         key==TfToken("lumenEnabled") || key==TfToken("timeSeconds") || key==TfToken("transparentBackground") || key==TfToken("lightGroups") ||
         key==TfToken("finalGatherQuality") || key==TfToken("reflectionQuality") || key==TfToken("sceneLightingQuality") || key==TfToken("sceneDetail") ||
         key==TfToken("maxTraceDistance") || key==TfToken("maxReflectionBounces") || key==TfToken("pathTracingBounces")) ++state_->requestSettingsRevision;

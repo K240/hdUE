@@ -87,6 +87,27 @@ extern "C" HDUE_VIEWPORT_EXPORT HdueResult HDUE_CALL hdue_set_viewport_options(c
     Delegate->SetRenderSetting(TfToken("timeSeconds"),VtValue(options->time_seconds));
     return HDUE_OK;
 }
+// One delegate setting as text; its type is that of the setting's default.
+extern "C" HDUE_VIEWPORT_EXPORT HdueResult HDUE_CALL hdue_set_viewport_setting(const char* name, const char* value) {
+    if (!name || !value) return HDUE_INVALID_ARGUMENT;
+    const auto state = Viewport.lock();
+    if (!state || !Delegate) return HDUE_PENDING;
+    if (GetCurrentThreadId() != state->createThread) return HDUE_WRONG_THREAD;
+    using namespace PXR_NS;
+    for (const auto& setting : Delegate->GetRenderSettingDescriptors()) {
+        if (setting.key != name) continue;
+        const std::string text = value;
+        try {
+            if (setting.defaultValue.IsHolding<std::string>()) Delegate->SetRenderSetting(setting.key, VtValue(text));
+            else if (setting.defaultValue.IsHolding<bool>()) Delegate->SetRenderSetting(setting.key, VtValue(std::stoi(text) != 0));
+            else if (setting.defaultValue.IsHolding<int>()) Delegate->SetRenderSetting(setting.key, VtValue(std::stoi(text)));
+            else if (setting.defaultValue.IsHolding<float>()) Delegate->SetRenderSetting(setting.key, VtValue(std::stof(text)));
+            else return HDUE_INVALID_ARGUMENT;
+        } catch (const std::exception&) { return HDUE_INVALID_ARGUMENT; }
+        return HDUE_OK;
+    }
+    return HDUE_INVALID_ARGUMENT;
+}
 extern "C" HDUE_VIEWPORT_EXPORT HdueResult HDUE_CALL hdue_get_viewport_report(char* text, uint64_t capacity, uint64_t* required) {
     if (!required || (capacity && !text)) return HDUE_INVALID_ARGUMENT;
     if (!Viewport.lock() || !Delegate) return HDUE_PENDING;
