@@ -40,7 +40,7 @@ Shadow of a thin wire, as the darkening of the ground below it:
 
 ### One picture per light
 
-`hdUE:lightGroups` writes `C_<name>` and `C_emission` beside `C`. The groups add up to `C` within 0.2–2%. Use it for single pictures only. In a sequence Lumen settles again for every group of every picture, which costs most of hdUE's speed advantage over Karma, and `C` came out about 2.6% darker from the second picture on.
+`hdUE:lightGroups` writes `C_<name>` and `C_emission` beside `C`. The groups add up to `C` within 0.2–2%. Use it for single pictures only. In a sequence Lumen settles again for every group of every picture, which costs most of hdUE's speed advantage over Karma, and `C` came out about 2.6% darker from the second picture on. `Render-Husk.ps1` therefore stops before a sequence with outputs named `C_*`; `-AllowLightGroups` renders it anyway.
 
 For a sequence, render once per light instead:
 

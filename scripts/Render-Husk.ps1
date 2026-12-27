@@ -7,6 +7,9 @@ Renders a USD file to disk with husk and hdUE. No Houdini window is needed.
 -Settings names the render settings prim, also one made for Karma; its camera,
 resolution and pictures are used unless given here. -LightModel applies where
 the file has no hdUE:lightModel. Run nothing else of Houdini meanwhile.
+A sequence with light groups (outputs named C_*) stops before it starts, because
+it takes many times longer than one run per light; see docs/karma-workflow.md.
+-AllowLightGroups renders it anyway.
 #>
 param(
     [Parameter(Mandatory=$true)][string]$InputUsd,
@@ -20,6 +23,7 @@ param(
     [string]$HoudiniRoot='',
     [string]$BuildDirectory='',
     [string]$Log='',
+    [switch]$AllowLightGroups,
     [string[]]$HuskArguments=@()
 )
 $ErrorActionPreference='Stop'
@@ -45,10 +49,32 @@ if ($Output) {
 if ($Settings) {$Arguments+=@('-s',$Settings)}
 if ($Camera) {$Arguments+=@('-c',$Camera)}
 if ($Resolution.Count) {$Arguments+=@('-r',$Resolution[0],$Resolution[1])}
+$FrameCount=0   # As the file says.
 if ($Frames.Count) {
     $Last=if ($Frames.Count -gt 1) {$Frames[1]} else {$Frames[0]}; $Step=if ($Frames.Count -gt 2) {$Frames[2]} else {1}
     if ($Step -lt 1 -or $Last -lt $Frames[0]) {throw 'The frame range is empty.'}
-    $Arguments+=@('-f',$Frames[0],'-n',([math]::Floor(($Last-$Frames[0])/$Step)+1),'-i',$Step)
+    $FrameCount=[int][math]::Floor(($Last-$Frames[0])/$Step)+1
+    $Arguments+=@('-f',$Frames[0],'-n',$FrameCount,'-i',$Step)
+}
+if ($FrameCount -ne 1 -and -not $AllowLightGroups) {
+    $Libraries=@(Get-ChildItem (Join-Path $HoudiniRoot 'houdini') -Directory -Filter 'python3.*libs')[0]
+    $Before=@{}; foreach ($Name in @('PATH','PYTHONPATH','HFS')) {$Before[$Name]=[Environment]::GetEnvironmentVariable($Name,'Process')}
+    try {
+        $env:HFS=$HoudiniRoot; $env:PATH="$HoudiniRoot\bin;$env:PATH"; $env:PYTHONPATH=$Libraries.FullName
+        $Python=Join-Path $HoudiniRoot (($Libraries.Name -replace 'libs$','' -replace '\.','')+'\python.exe')
+        $ErrorActionPreference='Continue'
+        # An empty argument would get lost on its way to a program.
+        $Found=@(& $Python (Join-Path $PSScriptRoot 'husk_light_groups.py') $InputUsd $(if ($Settings) {$Settings} else {'-'}) $FrameCount 2>$null)
+        $Checked=$LASTEXITCODE -eq 0 -and $Found.Count
+    } catch {$Checked=$false} finally {$ErrorActionPreference='Stop'; Restore-HdUEEnvironment -Snapshot $Before}
+    if (-not $Checked) {Write-Warning 'Could not check the file for light groups.'}
+    else {
+        $Groups=@($Found | Select-Object -Skip 1 | Where-Object {$_})
+        if ([int]$Found[0] -gt 1 -and $Groups.Count) {
+            throw ("This sequence of {0} frames asks for light groups ({1}). They settle again in every picture and take many times longer. " -f $Found[0],($Groups -join ', '))+
+                'Render the sequence once per light, with the other lights inactive, and add the pictures; see docs/karma-workflow.md. -AllowLightGroups renders it anyway.'
+        }
+    }
 }
 $Arguments+=$HuskArguments+$InputUsd.Replace('\','/')
 if (-not $Log) {$Log=Join-Path $TaskRoot ('out\husk\'+(Get-Date -Format 'yyyyMMdd-HHmmss')+'.log')}
