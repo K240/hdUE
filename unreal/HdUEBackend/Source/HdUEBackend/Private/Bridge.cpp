@@ -582,6 +582,16 @@ HdueResult HDUE_CALL ApplyEmission(HdueSession Handle, const HdueEmissionBatch* 
     Runtime.Error.Empty();
     return HDUE_OK;
 }
+HdueResult HDUE_CALL DescribeGeometry(HdueSession Handle, const HdueGeometryBatch* Batch) {
+    if (CheckReady() != HDUE_OK) return CheckReady();
+    if (!ValidSession(Handle) || !Batch) return HDUE_INVALID_ARGUMENT;
+    return Runtime.Session->Scene->DescribeGeometry(*Batch, Runtime.Error);
+}
+HdueResult HDUE_CALL GeometryStatus(HdueSession Handle, HdueGeometryStatus* Status) {
+    if (CheckReady() != HDUE_OK) return CheckReady();
+    if (!ValidSession(Handle) || !Status || Status->struct_size != sizeof(*Status)) return HDUE_INVALID_ARGUMENT;
+    *Status = Runtime.Session->Scene->GeometryStatus(); return HDUE_OK;
+}
 HdueResult HDUE_CALL ApplySurface(HdueSession Handle, const HdueSurfaceBatch* Batch) {
     if (CheckReady() != HDUE_OK) return CheckReady();
     if (!ValidSession(Handle) || !Batch) return HDUE_INVALID_ARGUMENT;
@@ -765,6 +775,11 @@ extern "C" HDUE_EXPORT HdueResult HDUE_CALL hdue_get_emission_api(uint32 Version
     if (!Api || Capacity < sizeof(*Api)) return HDUE_BUFFER_TOO_SMALL;
     if (Version != HDUE_EMISSION_ABI_VERSION) return HDUE_ABI_MISMATCH;
     *Api = {sizeof(*Api), HDUE_EMISSION_ABI_VERSION, ApplyEmission}; return HDUE_OK;
+}
+extern "C" HDUE_EXPORT HdueResult HDUE_CALL hdue_get_geometry_api(uint32 Version, uint32 Capacity, HdueGeometryApi* Api) {
+    if (!Api || Capacity < sizeof(*Api)) return HDUE_BUFFER_TOO_SMALL;
+    if (Version != HDUE_GEOMETRY_ABI_VERSION) return HDUE_ABI_MISMATCH;
+    *Api = {sizeof(*Api), HDUE_GEOMETRY_ABI_VERSION, DescribeGeometry, GeometryStatus}; return HDUE_OK;
 }
 extern "C" HDUE_EXPORT HdueResult HDUE_CALL hdue_get_surface_api(uint32 Version, uint32 Capacity, HdueSurfaceApi* Api) {
     if (!Api || Capacity < sizeof(*Api)) return HDUE_BUFFER_TOO_SMALL;

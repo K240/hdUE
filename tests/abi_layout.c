@@ -16,6 +16,11 @@ _Static_assert(sizeof(HdueEmission) == 40, "emission layout");
 _Static_assert(offsetof(HdueEmission, color) == 24, "emission color offset");
 _Static_assert(sizeof(HdueEmissionBatch) == 16, "emission batch layout");
 _Static_assert(sizeof(HdueEmissionApi) == 16, "emission API layout");
+#include "hdue/geometry_api.h"
+_Static_assert(sizeof(HdueGeometry) == 48, "geometry layout");
+_Static_assert(sizeof(HdueGeometryBatch) == 16, "geometry batch layout");
+_Static_assert(sizeof(HdueGeometryStatus) == 32, "geometry status layout");
+_Static_assert(sizeof(HdueGeometryApi) == 24, "geometry API layout");
 _Static_assert(sizeof(HdueMaterialDesc) == 48, "Material descriptor C ABI layout");
 _Static_assert(sizeof(HdueWetBinding) == 64, "wet binding layout");
 _Static_assert(offsetof(HdueWetBinding, mask) == 56, "wet mask pointer alignment");

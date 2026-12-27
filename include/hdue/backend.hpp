@@ -7,6 +7,7 @@
 #include "hdue/lighting_api.h"
 #include "hdue/surface_api.h"
 #include "hdue/emission_api.h"
+#include "hdue/geometry_api.h"
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -28,6 +29,7 @@ public:
     const HdueLightingApi& lighting_api() const { return lightingApi_; }
     const HdueSurfaceApi& surface_api() const { return surfaceApi_; }
     const HdueEmissionApi& emission_api() const { return emissionApi_; }
+    const HdueGeometryApi& geometry_api() const { return geometryApi_; }
     void initialize(const HdueInitDesc& desc);
     void shutdown();
     bool initialized() const { return initialized_; }
@@ -44,6 +46,7 @@ private:
     HdueLightingApi lightingApi_{};
     HdueSurfaceApi surfaceApi_{};
     HdueEmissionApi emissionApi_{};
+    HdueGeometryApi geometryApi_{};
     bool initialized_ = false;
 };
 

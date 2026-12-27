@@ -16,6 +16,9 @@
 #include "Materials/Material.h"
 #include "MaterialShared.h"
 #include "RHI.h"
+#include "StaticGeometry.h"
+#include "Async/ParallelFor.h"
+#include "Components/InstancedStaticMeshComponent.h"
 
 FHdueScene::FHdueScene(UWorld* InWorld) : Assets(InWorld), Lighting(MakeUnique<FHdueLighting>(InWorld)), World(InWorld) {}
 FHdueScene::~FHdueScene() {
@@ -77,6 +80,7 @@ void FHdueScene::Remove(const FString& Id) {
     DoubleSidedMeshes.Remove(Id);
     WetBindings.Remove(Id);
     GeometryRevisions.Remove(Id);
+    StaticBytes.Remove(Id); MirroredMeshes.Remove(Id);
 }
 void FHdueScene::SyncDoubleSided(const FString& MaterialId) {
     const auto* Source = Materials.Find(MaterialId);
@@ -87,15 +91,85 @@ void FHdueScene::BindMaterials() {
     for (const auto& Entry : MeshMaterials) {
         AActor** Actor = Actors.Find(Entry.Key);
         if (!Actor || !IsValid(*Actor)) continue;
-        auto* Component = (*Actor)->FindComponentByClass<UMeshComponent>();
+        TArray<UMeshComponent*> Components; (*Actor)->GetComponents(Components);
         if (const auto* Material = Materials.Find(Entry.Value)) {
             UMaterialInterface* Desired=Material->Get();
             const auto* Twin = DoubleSidedMeshes.Contains(Entry.Key) ? DoubleSidedMaterials.Find(Entry.Value) : nullptr;
             if (Twin) Desired=Twin->Get();
             if (const auto* Wet = WetBindings.Find(Entry.Key); Wet && (*Wet)->Base == Material->Get() &&
                 (*Wet)->Revision == GeometryRevisions.FindRef(Entry.Key)) Desired=(*Wet)->Material.Get();
-            if (Component->GetMaterial(0)!=Desired) Component->SetMaterial(0,Desired);
+            for (auto* Component : Components) if (Component->GetMaterial(0)!=Desired) Component->SetMaterial(0,Desired);
         }
+    }
+}
+HdueResult FHdueScene::DescribeGeometry(const HdueGeometryBatch& Batch, FString& Error) {
+    if (Batch.struct_size != sizeof(Batch) || (Batch.geometry_count && !Batch.geometries)) {
+        Error = TEXT("Invalid geometry batch."); return HDUE_INVALID_ARGUMENT;
+    }
+    for (uint32 I = 0; I < Batch.geometry_count; ++I) {
+        const auto& D = Batch.geometries[I];
+        if (D.struct_size != sizeof(D) || D.reserved || !D.id || D.instance_count > 20000000 ||
+            (D.flags & ~(HDUE_GEOMETRY_DYNAMIC | HDUE_GEOMETRY_KEEP)) || (D.instance_count && !D.instances) ||
+            (D.instances && (D.flags & HDUE_GEOMETRY_DYNAMIC))) {
+            Error = TEXT("Invalid geometry description."); return HDUE_INVALID_ARGUMENT;
+        }
+    }
+    for (uint32 I = 0; I < Batch.geometry_count; ++I) {
+        const auto& D = Batch.geometries[I];
+        FGeometry Item; Item.Flags = D.flags; Item.Instanced = D.instances != nullptr;
+        Item.ColorSource = D.colors;
+        Item.Instances.SetNumUninitialized(D.instance_count);
+        for (uint32 N = 0; N < D.instance_count; ++N) for (int32 C = 0; C < 16; ++C) Item.Instances[N].M[C/4][C%4] = D.instances[N*16+C];
+        if (D.instance_colors) Item.InstanceColors.Append(D.instance_colors, D.instance_count * 3);
+        PendingGeometry.Add(UTF8_TO_TCHAR(D.id), MoveTemp(Item));
+    }
+    return HDUE_OK;
+}
+HdueGeometryStatus FHdueScene::GeometryStatus() const {
+    HdueGeometryStatus Status{sizeof(HdueGeometryStatus)};
+    for (const auto& Entry : Actors) {
+        if (!IsValid(Entry.Value)) continue;
+        if (Entry.Value->FindComponentByClass<UDynamicMeshComponent>()) ++Status.dynamic_meshes;
+        TArray<UStaticMeshComponent*> Components; Entry.Value->GetComponents(Components);
+        if (!Components.IsEmpty()) ++Status.static_meshes;
+        for (const auto* Component : Components)
+            if (const auto* Instanced = Cast<UInstancedStaticMeshComponent>(Component)) Status.instances += Instanced->GetInstanceCount();
+    }
+    for (const auto& Entry : StaticBytes) Status.geometry_bytes += Entry.Value;
+    return Status;
+}
+void FHdueScene::SetInstances(AActor* Actor, const FGeometry& Geometry, const TFunctionRef<UStaticMesh*()>& Mirror) {
+    // UE renders a mirrored instance with the winding of its component. Draw
+    // the mirrored ones from a mirrored copy of the geometry instead.
+    const FMatrix Flip = FScaleMatrix(FVector(-1, 1, 1));
+    TArray<UInstancedStaticMeshComponent*> Components; Actor->GetComponents(Components);
+    for (int32 Side = 0; Side < 2; ++Side) {
+        TArray<FTransform> Transforms; TArray<float> Colors;
+        for (int32 I = 0; I < Geometry.Instances.Num(); ++I) {
+            const FMatrix& Matrix = Geometry.Instances[I];
+            const double Determinant = Matrix.RotDeterminant();
+            if (Determinant == 0 || (Determinant < 0) != (Side == 1)) continue;
+            Transforms.Emplace(Side ? Flip * Matrix : Matrix);
+            if (!Geometry.InstanceColors.IsEmpty()) Colors.Append(&Geometry.InstanceColors[I*3], 3);
+        }
+        auto* Component = Components.IsValidIndex(Side) ? Components[Side] : nullptr;
+        if (!Component) {
+            if (Side && Transforms.IsEmpty()) continue;
+            Component = NewObject<UInstancedStaticMeshComponent>(Actor);
+            Component->SetMobility(EComponentMobility::Movable);
+            Component->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+            Component->bDisableCollision = true;
+            Component->SetupAttachment(Actor->GetRootComponent());
+            Actor->AddInstanceComponent(Component);
+            Component->RegisterComponent();
+        }
+        if (Side && !Transforms.IsEmpty()) Component->SetStaticMesh(Mirror());
+        Component->ClearInstances();
+        Component->SetNumCustomDataFloats(Colors.IsEmpty() ? 0 : 3);
+        if (Transforms.IsEmpty()) continue;
+        Component->PreAllocateInstancesMemory(Transforms.Num());
+        Component->AddInstances(Transforms, false, false, false);
+        if (!Colors.IsEmpty()) Component->SetCustomData(0, Transforms.Num() - 1, Colors, true);
     }
 }
 bool FHdueScene::Apply(const HdueSceneBatch& Batch, FString& Error) {
@@ -103,6 +177,7 @@ bool FHdueScene::Apply(const HdueSceneBatch& Batch, FString& Error) {
         (Batch.light_count && !Batch.lights) || (Batch.removed_count && !Batch.removed_ids)) {
         Error = TEXT("Missing scene batch data."); return false;
     }
+    const auto Descriptions = MoveTemp(PendingGeometry); PendingGeometry.Reset();
     // Validate all mesh array bounds before mutating the scene.
     for (uint32 Index = 0; Index < Batch.mesh_count; ++Index) {
         const auto& Mesh = Batch.meshes[Index];
@@ -126,7 +201,7 @@ bool FHdueScene::Apply(const HdueSceneBatch& Batch, FString& Error) {
         for (auto* A : Fixtures) World->DestroyActor(A);
         Actors.Empty(); CameraLightDirections.Empty(); MeshMaterials.Empty(); Materials.Empty();
         DoubleSidedMaterials.Empty(); DoubleSidedMeshes.Empty();
-        WetBindings.Empty(); GeometryRevisions.Empty();
+        WetBindings.Empty(); GeometryRevisions.Empty(); StaticBytes.Empty(); MirroredMeshes.Empty();
     }
     for (uint32 Index = 0; Index < Batch.removed_count; ++Index) {
         if (Batch.removed_ids[Index]) Remove(UTF8_TO_TCHAR(Batch.removed_ids[Index]));
@@ -179,20 +254,53 @@ bool FHdueScene::Apply(const HdueSceneBatch& Batch, FString& Error) {
             SyncDoubleSided(MaterialId);
         } else DoubleSidedMaterials.Remove(MaterialId);
     }
+    // Welding dominates the upload of static meshes. Prepare a bounded number
+    // of them in parallel, then create the engine objects on this thread.
+    constexpr uint32 Window = 64;
+    TArray<FHdueStaticGeometry> Welded;
+    const auto Source = [&](const HdueMeshDesc& Desc, const FGeometry& Geometry) {
+        FHdueStaticSource Result; Result.Positions = Desc.positions; Result.Normals = Desc.normals; Result.UV = Desc.uv;
+        Result.Colors = Geometry.ColorSource;
+        Result.Indices = Desc.indices; Result.VertexCount = Desc.vertex_count; Result.IndexCount = Desc.index_count;
+        return Result;
+    };
+    const auto Describe = [&](const HdueMeshDesc& Desc) { return Descriptions.Find(UTF8_TO_TCHAR(Desc.id)); };
+    const auto Uploads = [](const HdueMeshDesc& Desc, const FGeometry* Geometry) {
+        return Geometry && !(Geometry->Flags & (HDUE_GEOMETRY_DYNAMIC | HDUE_GEOMETRY_KEEP)) && !(Desc.native_asset && *Desc.native_asset);
+    };
     for (uint32 Index = 0; Index < Batch.mesh_count; ++Index) {
+        if (Index % Window == 0) {
+            const int32 Count = FMath::Min(Window, Batch.mesh_count - Index);
+            Welded.Reset(); Welded.SetNum(Count);
+            ParallelFor(Count, [&](int32 I) {
+                const auto& Item = Batch.meshes[Index + I]; const auto* Geometry = Describe(Item);
+                if (Uploads(Item, Geometry)) HdUEWeldGeometry(Source(Item, *Geometry), Welded[I]);
+            }, EParallelForFlags::Unbalanced);
+        }
         const auto& Desc = Batch.meshes[Index];
         const FString Id = UTF8_TO_TCHAR(Desc.id);
+        const FGeometry* Geometry = Descriptions.Find(Id);
+        const bool Keep = Geometry && (Geometry->Flags & HDUE_GEOMETRY_KEEP);
+        const bool Instanced = Geometry && Geometry->Instanced;
         AActor* Actor = Actors.FindRef(Id);
         const bool Native = Desc.native_asset && *Desc.native_asset;
-        if (Actor && ((Actor->FindComponentByClass<UStaticMeshComponent>() != nullptr) != Native)) {
+        const bool Static = Native || (Geometry && !(Geometry->Flags & HDUE_GEOMETRY_DYNAMIC));
+        const auto* Current = Actor ? Actor->FindComponentByClass<UStaticMeshComponent>() : nullptr;
+        if (Keep) {
+            if (!Actor || (Current && Current->IsA<UInstancedStaticMeshComponent>()) != Instanced) {
+                Error = TEXT("No uploaded geometry to keep: ") + Id; return false;
+            }
+        } else if (Actor && ((Current != nullptr) != Static || (Current && Current->IsA<UInstancedStaticMeshComponent>()) != Instanced)) {
             Remove(Id); Actor = nullptr;
         }
         if (!Actor) {
             Actor = World->SpawnActor<AActor>();
             Actors.Add(Id, Actor);
-            if (Native) {
-                auto* Component = NewObject<UStaticMeshComponent>(Actor);
+            if (Static) {
+                auto* Component = Instanced ? NewObject<UInstancedStaticMeshComponent>(Actor) : NewObject<UStaticMeshComponent>(Actor);
                 Component->SetMobility(EComponentMobility::Movable);
+                if (!Native) Component->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+                if (auto* Instances = Cast<UInstancedStaticMeshComponent>(Component)) Instances->bDisableCollision = true;
                 Actor->SetRootComponent(Component);
                 Actor->AddInstanceComponent(Component);
                 Component->RegisterComponent();
@@ -211,12 +319,34 @@ bool FHdueScene::Apply(const HdueSceneBatch& Batch, FString& Error) {
         FMatrix Matrix;
         for (int R = 0; R < 4; ++R) for (int C = 0; C < 4; ++C) Matrix.M[R][C] = Desc.transform[R * 4 + C];
         Actor->SetActorTransform(FTransform(Matrix));
-        if (Native) {
+        if (Keep) {
+            if (Instanced) SetInstances(Actor, *Geometry, [&]() -> UStaticMesh* {
+                const auto* Mirrored = MirroredMeshes.Find(Id); return Mirrored ? Mirrored->Get() : nullptr; });
+        } else if (Native) {
             auto* Mesh = LoadObject<UStaticMesh>(nullptr, UTF8_TO_TCHAR(Desc.native_asset));
             if (!Mesh) { Error = TEXT("Native StaticMesh not found in cooked content."); return false; }
             if ((Desc.flags & HDUE_MESH_REQUIRE_NANITE) && !Mesh->HasValidNaniteData()) { Error = TEXT("Native asset has no cooked Nanite data."); return false; }
             UE_LOG(LogTemp, Display, TEXT("hdUE native mesh %s: NaniteData=%d"), *Mesh->GetPathName(), Mesh->HasValidNaniteData());
             Actor->FindComponentByClass<UStaticMeshComponent>()->SetStaticMesh(Mesh);
+        } else if (Static) {
+            uint64 Bytes = 0;
+            Actor->FindComponentByClass<UStaticMeshComponent>()->SetStaticMesh(HdUECreateStaticMesh(Welded[Index % Window], Bytes));
+            MirroredMeshes.Remove(Id);
+            if (Instanced) {
+                // Later transform updates carry no vertices, so an instanced
+                // mesh with any mirrored instance keeps both versions.
+                const bool Mirrored = Geometry->Instances.ContainsByPredicate([](const FMatrix& M) { return M.RotDeterminant() < 0; });
+                if (Mirrored) {
+                    auto Reflected = Source(Desc, *Geometry); Reflected.MirrorX = true;
+                    FHdueStaticGeometry Weld; HdUEWeldGeometry(Reflected, Weld);
+                    uint64 More = 0;
+                    MirroredMeshes.Add(Id, TStrongObjectPtr<UStaticMesh>(HdUECreateStaticMesh(Weld, More))); Bytes += More;
+                }
+                SetInstances(Actor, *Geometry, [&]() -> UStaticMesh* {
+                    const auto* Mirror = MirroredMeshes.Find(Id); return Mirror ? Mirror->Get() : nullptr; });
+            }
+            StaticBytes.Add(Id, Bytes);
+            ++GeometryRevisions.FindOrAdd(Id); ++GeometryUploads;
         } else {
             using namespace UE::Geometry;
             FDynamicMesh3 Mesh;

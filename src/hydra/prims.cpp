@@ -144,12 +144,15 @@ public:
         std::set<std::string> current;
         for (auto& part : parts) {
             const auto previous = state->meshes.find(part.id);
-            if (previous != state->meshes.end() && previous->second.points == part.points) part.pickMesh = previous->second.pickMesh;
-            if (!part.pickMesh) part.pickMesh = std::make_shared<HdUEPickMesh>(part.points);
+            const bool known = previous != state->meshes.end();
+            const bool samePoints = known && previous->second.points == part.points;
+            if (samePoints) part.pickMesh = previous->second.pickMesh;
+            part.deforming = known && (previous->second.deforming || (!samePoints && previous->second.points.size() == part.points.size()));
+            part.geometryDirty = !known || previous->second.geometryDirty || !samePoints || previous->second.normals != part.normals || previous->second.uv != part.uv;
             const bool onlyNativeBounds = previous != state->meshes.end() && !part.sceneAsset.empty() &&
                 previous->second.sceneAsset==part.sceneAsset && previous->second.transform==part.transform && previous->second.visible==part.visible;
-            const bool meshChanged = !onlyNativeBounds && (previous == state->meshes.end() || previous->second.points != part.points ||
-                previous->second.normals != part.normals || previous->second.uv != part.uv || previous->second.transform != part.transform ||
+            const bool meshChanged = !onlyNativeBounds && (previous == state->meshes.end() || part.geometryDirty || previous->second.instances != part.instances ||
+                previous->second.instanced != part.instanced || previous->second.transform != part.transform ||
                 previous->second.material != part.material || previous->second.visible != part.visible || previous->second.sceneAsset != part.sceneAsset ||
                 previous->second.doubleSided != part.doubleSided);
             const auto id = part.id;

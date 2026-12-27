@@ -12,6 +12,8 @@
 #include "pxr/base/gf/vec4f.h"
 #include "pxr/base/tf/diagnostic.h"
 #include "pxr/base/tf/getenv.h"
+#include "pxr/base/work/loops.h"
+#include <array>
 #include <cmath>
 #include <chrono>
 #include <numeric>
@@ -32,7 +34,7 @@ HdUEState::~HdUEState() { if (session && backend) backend->api().destroy_session
 void HdUEState::erase(const std::string& id) {
     std::lock_guard lock(mutex);
     meshes.erase(id); materials.erase(id); lights.erase(id);
-    geometryRevisions.erase(id);
+    geometryRevisions.erase(id); uploaded.erase(id);
     dirtyMeshes.erase(id); dirtyMaterials.erase(id); dirtyLights.erase(id);
     removed.insert(id); ++revision;
 }
@@ -52,12 +54,30 @@ std::string asset(const HdUEState& state, const char* key, const std::string& id
     const auto it = mapping.find(id);
     return it != mapping.end() && it->second.IsHolding<std::string>() ? it->second.UncheckedGet<std::string>() : "";
 }
+enum HdUEMeshPath : uint32_t { HdUENativeMesh, HdUEDynamicMesh, HdUEStaticMesh, HdUEInstancedMesh };
+struct Upload {
+    std::string native;
+    std::vector<float> positions, normals, uv;
+    std::vector<uint32_t> indices;
+    std::vector<double> instances;
+    std::array<double, 16> transform{};
+    uint32_t path = HdUEDynamicMesh;
+    bool baked = true, keep = false;
+};
+// Orthogonal axes without a reflection.
+bool HdUERigid(const GfMatrix4d& m) {
+    const GfVec3d x = m.GetRow3(0), y = m.GetRow3(1), z = m.GetRow3(2);
+    const double a = x.GetLength(), b = y.GetLength(), c = z.GetLength();
+    return a > 1e-12 && b > 1e-12 && c > 1e-12 && m.GetDeterminant() > 0 &&
+        std::abs(GfDot(x, y)) < 1e-6 * a * b && std::abs(GfDot(y, z)) < 1e-6 * b * c && std::abs(GfDot(x, z)) < 1e-6 * a * c;
+}
 void submit(HdUEState& state) {
     std::vector<HdueMeshDesc> meshes;
     std::vector<HdueAssetDesc> sceneAssets;
-    std::vector<std::vector<float>> positions, normals, uvs;
-    std::vector<std::vector<uint32_t>> indices;
-    std::vector<std::string> nativeMeshes, nativeMaterials;
+    std::vector<HdueGeometry> geometries;
+    std::vector<const HdUEMeshData*> items;
+    std::set<std::string> wetIds;
+    std::vector<std::string> nativeMaterials;
     std::vector<HdueMaterialDesc> materials;
     std::vector<HdueLightDesc> lights;
     std::vector<HdueLight> extendedLights;
@@ -95,8 +115,12 @@ void submit(HdUEState& state) {
     }
     const auto& surfaceApi=state.backend->surface_api();
     if (!wet.empty() && !surfaceApi.apply) throw std::runtime_error("Wet surface extension unavailable; build/cook/stage the current runtime.");
-    const auto count = state.dirtyMeshes.size();
-    positions.reserve(count); normals.reserve(count); uvs.reserve(count); indices.reserve(count); nativeMeshes.reserve(count);
+    // Surface effects write into a dynamic mesh. Move their targets there, and
+    // cached meshes back when the effect ends.
+    for (const auto& binding : wet) wetIds.insert(binding.object_id);
+    for (const auto& [id, held] : state.uploaded) if (state.meshes.count(id) &&
+        ((held.path != HdUEDynamicMesh) == (wetIds.count(id) != 0) || (held.path == HdUEDynamicMesh && !state.meshes.at(id).deforming)) &&
+        held.path != HdUENativeMesh) state.dirtyMeshes.insert(id);
     nativeMaterials.reserve(state.dirtyMaterials.size());
     for (const auto& id : state.dirtyMaterials) {
         const auto& data = state.materials.at(id);
@@ -112,52 +136,84 @@ void submit(HdUEState& state) {
         const auto& data = state.meshes.at(id);
         if (!data.sceneAsset.empty()) {
             HdueAssetDesc d{}; d.struct_size=sizeof(d); d.id=data.id.c_str(); d.asset_path=data.sceneAsset.c_str(); d.visible=data.visible;
-            GfMatrix4d basis(1);
-            for (int r=0; r<3; ++r) { GfVec3d e(0); e[r]=1; const auto v=state.convert(e); for (int c=0; c<3; ++c) basis[r][c]=v[c]; }
-            const auto t=basis.GetInverse()*data.transform*basis;
+            GfMatrix4d sceneBasis(1);
+            for (int r=0; r<3; ++r) { GfVec3d e(0); e[r]=1; const auto v=state.convert(e); for (int c=0; c<3; ++c) sceneBasis[r][c]=v[c]; }
+            const auto t=sceneBasis.GetInverse()*data.transform*sceneBasis;
             for (int r=0; r<4; ++r) for (int c=0; c<4; ++c) d.transform[r*4+c]=t[r][c];
             sceneAssets.push_back(d); removed.push_back(data.id.c_str());
             continue;
         }
-        nativeMeshes.push_back(asset(state, "nativeMeshAssets", id));
-        positions.emplace_back(); normals.emplace_back(); uvs.emplace_back(); indices.emplace_back();
-        auto& p = positions.back(); auto& n = normals.back(); auto& uv = uvs.back(); auto& index = indices.back();
-        const auto normalTransform = data.transform.GetInverse().GetTranspose();
-        for (size_t i = 0; i < data.points.size(); ++i) {
-            const auto point = state.convert(data.transform.Transform(GfVec3d(data.points[i])));
-            for (int c = 0; c < 3; ++c) p.push_back(float(point[c]));
-            if (data.normals.size() == data.points.size()) {
-                auto normal = state.convert(normalTransform.TransformDir(GfVec3d(data.normals[i])), true).GetNormalized();
-                for (int c = 0; c < 3; ++c) n.push_back(float(normal[c]));
+        items.push_back(&data);
+    }
+    const auto& geometryApi = state.backend->geometry_api();
+    const bool cached = geometryApi.describe && state.setting<bool>("staticMeshes", true);
+    GfMatrix4d basis(1);
+    for (int r = 0; r < 3; ++r) { GfVec3d e(0); e[r] = 1; const auto v = state.convert(e); for (int c = 0; c < 3; ++c) basis[r][c] = v[c]; }
+    const auto basisInverse = basis.GetInverse();
+    const auto toUnreal = [&](const GfMatrix4d& m) { return basisInverse * m * basis; };
+    std::vector<Upload> uploads(items.size());
+    // Every mesh is independent. The scene maps are only read here.
+    const auto prepare = [&](size_t begin, size_t end) {
+        for (size_t item = begin; item < end; ++item) {
+            const auto& data = *items[item]; auto& out = uploads[item];
+            const auto old = state.uploaded.find(data.id);
+            out.native = asset(state, "nativeMeshAssets", data.id);
+            const bool wetMesh = wetIds.count(data.id) != 0;
+            out.path = !out.native.empty() ? HdUENativeMesh : !cached || wetMesh || (data.deforming && !data.instanced) ? HdUEDynamicMesh :
+                data.instanced ? HdUEInstancedMesh : HdUEStaticMesh;
+            // UE composes translation, rotation and scale. Any other transform,
+            // and a mirrored one, has to be applied to the vertices.
+            out.baked = !data.instanced && out.path != HdUENativeMesh && (out.path == HdUEDynamicMesh || !HdUERigid(data.transform));
+            out.keep = cached && old != state.uploaded.end() && !data.geometryDirty && old->second.path == out.path && old->second.baked == out.baked &&
+                (out.path == HdUEStaticMesh || out.path == HdUEInstancedMesh) && (!out.baked || old->second.transform == data.transform);
+            const auto placement = out.path == HdUENativeMesh || !(out.baked || data.instanced) ? toUnreal(data.transform) : GfMatrix4d(1);
+            for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) out.transform[r * 4 + c] = placement[r][c];
+            if (data.instanced) for (const auto& instance : data.instances) {
+                const auto m = toUnreal(instance);
+                for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) out.instances.push_back(m[r][c]);
             }
-            if (data.uv.size() == data.points.size()) { uv.push_back(data.uv[i][0]); uv.push_back(1 - data.uv[i][1]); }
+            if (out.keep) continue;
+            const GfMatrix4d local = out.baked ? data.transform * basis : basis;
+            GfMatrix4d normalMatrix = local; normalMatrix.SetTranslateOnly(GfVec3d(0));
+            normalMatrix = normalMatrix.GetInverse().GetTranspose();
+            const size_t count = data.points.size();
+            const bool normals = data.normals.size() == count, uv = data.uv.size() == count;
+            out.positions.resize(count * 3); out.normals.resize(normals ? count * 3 : 0); out.uv.resize(uv ? count * 2 : 0);
+            for (size_t i = 0; i < count; ++i) {
+                const auto point = local.TransformAffine(GfVec3d(data.points[i]));
+                for (int c = 0; c < 3; ++c) out.positions[i * 3 + c] = float(point[c]);
+                if (normals) {
+                    const auto normal = normalMatrix.TransformDir(GfVec3d(data.normals[i])).GetNormalized();
+                    for (int c = 0; c < 3; ++c) out.normals[i * 3 + c] = float(normal[c]);
+                }
+                if (uv) { out.uv[i * 2] = data.uv[i][0]; out.uv[i * 2 + 1] = 1 - data.uv[i][1]; }
+            }
+            out.indices.resize(count); std::iota(out.indices.begin(), out.indices.end(), 0u);
+            // Preserve front faces when a baked transform adds another
+            // handedness reversal.
+            if (out.baked && data.transform.GetDeterminant() < 0)
+                for (size_t i = 0; i + 2 < count; i += 3) std::swap(out.indices[i + 1], out.indices[i + 2]);
         }
-        index.resize(data.points.size()); std::iota(index.begin(), index.end(), 0u);
-        // World transforms are baked into dynamic vertices. Preserve front
-        // faces when an authored transform adds another handedness reversal.
-        if (data.transform.GetDeterminant() < 0)
-            for (size_t i = 0; i + 2 < index.size(); i += 3) std::swap(index[i + 1], index[i + 2]);
+    };
+    WorkParallelForN(items.size(), prepare, 1);
+    for (size_t item = 0; item < items.size(); ++item) {
+        const auto& data = *items[item]; const auto& in = uploads[item];
         HdueMeshDesc desc{};
-        desc.id = data.id.c_str(); desc.material_id = data.material.c_str(); desc.native_asset = nativeMeshes.back().c_str();
-        desc.positions = p.data(); desc.normals = n.empty() ? nullptr : n.data(); desc.uv = uv.empty() ? nullptr : uv.data();
-        desc.indices = index.data(); desc.vertex_count = uint32_t(data.points.size()); desc.index_count = uint32_t(index.size()); desc.visible = data.visible;
-        desc.flags = state.setting<bool>("requireNanite", false) && !nativeMeshes.back().empty() ? HDUE_MESH_REQUIRE_NANITE : 0;
+        desc.id = data.id.c_str(); desc.material_id = data.material.c_str(); desc.native_asset = in.native.c_str();
+        desc.positions = in.positions.data(); desc.normals = in.normals.empty() ? nullptr : in.normals.data(); desc.uv = in.uv.empty() ? nullptr : in.uv.data();
+        desc.indices = in.indices.data(); desc.vertex_count = uint32_t(in.positions.size() / 3); desc.index_count = uint32_t(in.indices.size());
+        desc.visible = data.visible && (!data.instanced || !data.instances.empty());
+        desc.flags = state.setting<bool>("requireNanite", false) && !in.native.empty() ? HDUE_MESH_REQUIRE_NANITE : 0;
         if (data.doubleSided) desc.flags |= HDUE_MESH_DOUBLE_SIDED;
-        for (int i = 0; i < 4; ++i) desc.transform[i * 4 + i] = 1;
-        if (!nativeMeshes.back().empty()) {
-            // The cooked sample cube has side 100 cm. Native geometry keeps its
-            // own dimensions; only its placement transform comes from Hydra.
-            GfMatrix4d basis(1);
-            for (int r = 0; r < 3; ++r) {
-                GfVec3d e(0); e[r] = 1;
-                const auto v = state.convert(e);
-                for (int c = 0; c < 3; ++c) basis[r][c] = v[c];
-            }
-            const auto transform = basis.GetInverse() * data.transform * basis;
-            for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) desc.transform[r * 4 + c] = transform[r][c];
-        }
+        std::copy(in.transform.begin(), in.transform.end(), desc.transform);
         meshes.push_back(desc);
-        if (TfGetenvBool("HDUE_TRACE_SCENE", false)) TF_STATUS("hdUE mesh %s material=%s first=(%g,%g,%g)", desc.id, desc.material_id, p.empty()?0:p[0], p.empty()?0:p[1], p.empty()?0:p[2]);
+        if (cached && in.path != HdUENativeMesh) {
+            HdueGeometry geometry{}; geometry.struct_size = sizeof(geometry); geometry.id = desc.id;
+            geometry.flags = (in.path == HdUEDynamicMesh ? HDUE_GEOMETRY_DYNAMIC : 0u) | (in.keep ? HDUE_GEOMETRY_KEEP : 0u);
+            if (data.instanced) { static const double none = 0; geometry.instances = in.instances.empty() ? &none : in.instances.data(); geometry.instance_count = uint32_t(data.instances.size()); }
+            geometries.push_back(geometry);
+        }
+        if (TfGetenvBool("HDUE_TRACE_SCENE", false)) TF_STATUS("hdUE mesh %s material=%s path=%u keep=%d vertices=%u", desc.id, desc.material_id, in.path, in.keep, desc.vertex_count);
     }
     const double viewerIntensity = state.setting<double>("viewerLightIntensity", state.setting<float>("viewerLightIntensity", 4.f));
     if (!std::isfinite(viewerIntensity) || viewerIntensity < 0 || viewerIntensity > 100)
@@ -262,9 +318,19 @@ void submit(HdUEState& state) {
     batch.lights = lightingApi.upsert?nullptr:lights.data(); batch.light_count = lightingApi.upsert?0:uint32_t(lights.size());
     batch.removed_ids = removed.data(); batch.removed_count = uint32_t(removed.size());
     if (batch.reset_scene || batch.mesh_count || batch.material_count || batch.light_count || batch.removed_count) {
+        if (!geometries.empty()) {
+            HdueGeometryBatch description{sizeof(HdueGeometryBatch), uint32_t(geometries.size()), geometries.data()};
+            state.backend->require(geometryApi.describe(state.session, &description), "describe_geometry");
+        }
         state.backend->require(state.backend->api().apply_scene(state.session, &batch), "apply_scene");
+        if (batch.reset_scene) state.uploaded.clear();
+        for (const auto& id : state.removed) state.uploaded.erase(id);
+        for (size_t item = 0; item < items.size(); ++item) {
+            state.uploaded[items[item]->id] = {uploads[item].path, uploads[item].baked, items[item]->transform};
+            state.meshes.at(items[item]->id).geometryDirty = false;
+        }
         for (const auto& id:state.removed) state.geometryRevisions.erase(id);
-        for (const auto& mesh:meshes) if (!mesh.native_asset || !*mesh.native_asset) ++state.geometryRevisions[mesh.id];
+        for (size_t item=0;item<items.size();++item) if (const auto& mesh=meshes[item]; uploads[item].path!=HdUENativeMesh && !uploads[item].keep) ++state.geometryRevisions[mesh.id];
     }
     if (!emissions.empty()) {
         HdueEmissionBatch update{sizeof(HdueEmissionBatch), uint32_t(emissions.size()), emissions.data()};
@@ -382,7 +448,7 @@ public:
                 HdueSessionDesc desc{}; desc.struct_size = sizeof(desc); desc.width = buffer->GetWidth(); desc.height = buffer->GetHeight();
                 s.backend->require(s.backend->api().create_session(&desc, &s.session), "create_session");
                 s.width = desc.width; s.height = desc.height; s.firstBatch = true;
-                s.geometryRevisions.clear(); s.surfaceStatus={sizeof(HdueSurfaceStatus)};
+                s.geometryRevisions.clear(); s.uploaded.clear(); s.surfaceStatus={sizeof(HdueSurfaceStatus)};
                 depthEnabled_=false;
                 for (const auto& [id, data] : s.meshes) s.dirtyMeshes.insert(id);
                 for (const auto& [id, data] : s.materials) s.dirtyMaterials.insert(id);
@@ -623,7 +689,7 @@ void HdUERenderDelegate::SetRenderSetting(const TfToken& key, const VtValue& val
         for (const auto& [id, v] : state_->materials) state_->dirtyMaterials.insert(id);
         ++state_->revision;
     }
-    if (key == TfToken("nativeMeshAssets") || key == TfToken("requireNanite") || key == TfToken("metersPerUnit") || key == TfToken("upAxis")) {
+    if (key == TfToken("nativeMeshAssets") || key == TfToken("requireNanite") || key == TfToken("staticMeshes") || key == TfToken("metersPerUnit") || key == TfToken("upAxis")) {
         for (const auto& [id, v] : state_->materials) state_->dirtyMaterials.insert(id);
         for (const auto& [id, v] : state_->meshes) state_->dirtyMeshes.insert(id);
         for (const auto& [id, v] : state_->lights) state_->dirtyLights.insert(id);
@@ -780,7 +846,7 @@ bool HdUERenderDelegate::InvokeCommand(const TfToken& command, const HdCommandAr
         }
     }
     for (const auto& [id, mesh] : state_->meshes) {
-        if (!mesh.visible || !mesh.pickMesh || !asset(*state_, "nativeMeshAssets", id).empty() || std::abs(mesh.transform.GetDeterminant()) < 1e-20) continue;
+        if (!mesh.visible || mesh.points.empty() || !asset(*state_, "nativeMeshAssets", id).empty() || std::abs(mesh.transform.GetDeterminant()) < 1e-20) continue;
         const auto material = asset(*state_, "nativeMaterialAssets", mesh.material);
         // Native materials own their culling; USD sidedness selects the generic one.
         const bool twoSided = material.empty() ? mesh.doubleSided && mesh.sceneAsset.empty() :
@@ -789,7 +855,7 @@ bool HdUERenderDelegate::InvokeCommand(const TfToken& command, const HdCommandAr
         // Preserve the ray parameter through nonuniform/negative scale.
         const GfRay local(inverse.Transform(origin), inverse.TransformDir(direction));
         HdUEPickHit hit;
-        if (!mesh.pickMesh->intersect(mesh.points, local, minimum, maximum, &hit, twoSided)) continue;
+        if (!mesh.picking().intersect(mesh.points, local, minimum, maximum, &hit, twoSided)) continue;
         maximum = hit.distance;
         const GfVec3d point = origin + direction * hit.distance;
         GfVec3d normal(0);

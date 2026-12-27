@@ -29,7 +29,16 @@ struct HdUEMeshData {
     std::vector<uint32_t> sourceCorners;
     GfMatrix4d transform{1};
     bool visible = true, doubleSided = false;
-    std::shared_ptr<const HdUEPickMesh> pickMesh;
+    // Built by the first pick; most renders never need it.
+    mutable std::shared_ptr<const HdUEPickMesh> pickMesh;
+    const HdUEPickMesh& picking() const { if (!pickMesh) pickMesh = std::make_shared<HdUEPickMesh>(points); return *pickMesh; }
+    // Points, normals, UVs or subsets differ from the uploaded version.
+    bool geometryDirty = true;
+    // The points have changed since the prim appeared.
+    bool deforming = false;
+    // World transform of every instance, including the prototype transform.
+    bool instanced = false;
+    std::vector<GfMatrix4d> instances;
 };
 struct HdUEMaterialData {
     std::string id, texture, emissiveTexture;
@@ -62,6 +71,9 @@ struct HdUEState : HdRenderParam {
     std::map<std::string, HdUEMaterialData> materials;
     std::map<std::string, HdUELightData> lights;
     std::map<std::string, uint64_t> geometryRevisions;
+    // What the backend holds for a mesh: upload path and baked transform.
+    struct Uploaded { uint32_t path = 0; bool baked = false; GfMatrix4d transform{1}; };
+    std::map<std::string, Uploaded> uploaded;
     HdRenderIndex* renderIndex = nullptr;
     std::set<std::string> dirtyMeshes, dirtyMaterials, dirtyLights, removed;
     HdRenderSettingsMap settings;
