@@ -288,7 +288,7 @@ void submit(HdUEState& state) {
         }
         extendedLights.push_back(light);
     };
-    const auto lightModel = state.setting<std::string>("lightModel", "hdue");
+    const auto lightModel = state.setting<std::string>("lightModel", TfGetenv("HDUE_LIGHT_MODEL", "hdue"));
     if (lightModel != "hdue" && lightModel != "karma") throw std::runtime_error("lightModel must be hdue or karma");
     const bool karmaLights = lightModel == "karma";
     for (const auto& id : state.dirtyLights) {
@@ -782,7 +782,7 @@ HdRenderSettingDescriptorList HdUERenderDelegate::GetRenderSettingDescriptors() 
     {"Maximum texture resolution (0: file size)", TfToken("textureMaxResolution"), VtValue(0)},
     {"Texture mipmaps", TfToken("textureMipmaps"), VtValue(true)},
     {"Transparent background", TfToken("transparentBackground"), VtValue(false)},
-    {"Light units (hdue or karma)", TfToken("lightModel"), VtValue(std::string("hdue"))},
+    {"Light units (hdue or karma)", TfToken("lightModel"), VtValue(TfGetenv("HDUE_LIGHT_MODEL", "hdue"))},
     {"Final gather quality", TfToken("finalGatherQuality"), VtValue(1.f)}, {"Reflection quality", TfToken("reflectionQuality"), VtValue(1.f)},
     {"Lumen scene lighting quality", TfToken("sceneLightingQuality"), VtValue(1.f)}, {"Lumen scene detail", TfToken("sceneDetail"), VtValue(1.f)},
     {"Lumen trace distance (m)", TfToken("maxTraceDistance"), VtValue(200.f)}, {"Lumen reflection bounces", TfToken("maxReflectionBounces"), VtValue(1)},
