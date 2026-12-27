@@ -50,6 +50,7 @@ def check(path):
     assert residual < .05, "The groups do not add up"
     assert key[..., 2].mean() < key[..., 0].mean() < 100 and emission[..., 1].mean() > 5 * emission[..., 0].mean(), "Wrong lights in a group"
     assert alpha[2, 2] == 0 and alpha[250, 260] == 1 and ((alpha > .1) & (alpha < .9)).sum() > 100, "Alpha is no antialiased coverage"
+    assert np.abs(beauty[2, 2]).max() < .01 and np.abs(sky[2, 2]).max() < .01, "The environment shows behind a transparent background"
     print("PASS light groups")
 
 

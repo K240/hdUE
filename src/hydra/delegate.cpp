@@ -624,6 +624,7 @@ public:
                     }
                     ++s.publishedFrames;
                     s.lastFrame = frame; lastFrame_ = frame.frame_id;
+                    s.pictureTime = s.pictureScene + HdUEState::milliseconds(s.pictureStart);
                 }
             } else if (result != HDUE_PENDING && result != HDUE_OK) s.backend->require(result, "poll_frame");
             converged_ = s.lastFrame.frame_id && s.lastFrame.converged;
@@ -672,6 +673,7 @@ public:
                 if (settling_) request.warmup_frames = uint32_t(settle);
                 configureView(s, settling_);
                 const auto requestStart = std::chrono::steady_clock::now();
+                if (!nextGroup) { s.pictureStart = HdUEState::Clock::now(); s.pictureScene = changed ? s.timings.sync + s.timings.convert + s.timings.apply : 0; }
                 const auto requested=s.backend->api().request_render(s.session, &request);
                 if(requested==HDUE_PENDING) {
                     s.assetRequestPending=true; converged_=false; s.lastFrame={};
@@ -928,7 +930,8 @@ VtDictionary HdUERenderDelegate::GetRenderStats() const {
         {"diagnostics", VtValue(state_->diagnostics)},
         {"timeSyncMs", VtValue(state_->timings.sync)}, {"timeConvertMs", VtValue(state_->timings.convert)},
         {"timeApplyMs", VtValue(state_->timings.apply)}, {"timeWaitMs", VtValue(state_->timings.wait)},
-        {"requestToFrameMs", VtValue(state_->lastFrame.request_to_frame_ms)}, {"readbackMs", VtValue(state_->lastFrame.readback_ms)} };
+        {"requestToFrameMs", VtValue(state_->lastFrame.request_to_frame_ms)}, {"readbackMs", VtValue(state_->lastFrame.readback_ms)},
+        {"totalClockTime", VtValue(state_->pictureTime / 1000)} };   // Seconds; husk writes it to the file.
 }
 bool HdUERenderDelegate::InvokeCommand(const TfToken& command, const HdCommandArgs& args) {
     if (command == TfToken("hdue:sampleMemory")) {

@@ -64,6 +64,8 @@ struct HdUETimings {
 struct HdUEState : HdRenderParam {
     using Clock = std::chrono::steady_clock;
     HdUETimings timings;
+    Clock::time_point pictureStart{};   // First request of the picture, before settling and light groups.
+    double pictureScene = 0, pictureTime = 0;   // Milliseconds: scene update, whole picture.
     Clock::time_point syncStart{}, submitEnd{};
     static double milliseconds(Clock::time_point from) { return std::chrono::duration<double, std::milli>(Clock::now() - from).count(); }
     void syncing() { std::lock_guard lock(mutex); if (syncStart == Clock::time_point{}) syncStart = Clock::now(); }

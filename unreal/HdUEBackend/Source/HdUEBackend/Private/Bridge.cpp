@@ -324,7 +324,7 @@ HdueResult HDUE_CALL RequestRender(HdueSession Handle, const HdueRenderRequest* 
     if (IConsoleVariable* CVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.PathTracing.Denoiser"))) CVar->Set(0, ECVF_SetByCode);
     if (IConsoleVariable* CVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.PathTracing.FrameIndependentTemporalSeed"))) CVar->Set(0, ECVF_SetByCode);
     if (IConsoleVariable* CVar=IConsoleManager::Get().FindConsoleVariable(TEXT("r.PathTracing.VisibleLights")))
-        CVar->Set(Session->Scene->Lighting->BackgroundVisible()?2:0,ECVF_SetByCode);
+        CVar->Set(!ViewOptions.coverage_alpha && Session->Scene->Lighting->BackgroundVisible()?2:0,ECVF_SetByCode);
     return HDUE_OK;
 }
 
@@ -397,7 +397,8 @@ void Draw(const TSharedPtr<FSession, ESPMode::ThreadSafe>& Session) {
     Job->Preparing = Session->Preparing;
     Job->CoverageAlpha = ViewOptions.coverage_alpha != 0;
     Job->DepthEnabled = Session->DepthEnabled || Job->CoverageAlpha;
-    if(!PathTracing && Session->Scene->Lighting->BackgroundVisible()) {
+    // A transparent background keeps the sky out of the colors as well as out of alpha.
+    if(!PathTracing && !Job->CoverageAlpha && Session->Scene->Lighting->BackgroundVisible()) {
         Job->Environment=Session->Scene->Lighting->EnvironmentTexture();
         Job->EnvironmentScale=Session->Scene->Lighting->EnvironmentScale();
     }
