@@ -158,6 +158,8 @@ New-Item -ItemType Directory -Force .local | Out-Null
 
 The update script places the current depth-capable DLL under a content-hash filename. `-SetDefault` records an ignored fallback profile. An explicit `-RuntimeConfig`, `HDUE_RUNTIME_CONFIG`, or the local `runtime_config` key takes priority over that fallback. Restart Houdini to change runtimes.
 
+Set `HDUE_EXTRA_ARGS` to append UE command-line switches when the host starts, for example `-dpcvars=r.PathTracing.MaxBounces=2`.
+
 The launcher registers `Unreal Engine (hdUE)` for its process without editing the user's Houdini environment file. It creates a source layer and an `hdUE_settings` subnet. Lumen is the default mode; Path Tracer defaults to 64 samples. Standard tumble, pan, and dolly controls are used. A secondary image window is optional.
 
 Output uses **Y-up and one unit per meter**. Normalization preserves prim paths, original transform interpolation, reset stacks, and camera optical dimensions. The subnet's source-axis and source-unit controls handle inputs whose metadata was lost during composition.
