@@ -218,17 +218,22 @@ public:
             data.metallic = value(get("metallic"), data.metallic);
             data.roughness = value(get("roughness"), data.roughness);
             data.opacity = value(get("opacity"), data.opacity);
-            const auto connection = node.inputConnections.find(TfToken("diffuseColor"));
-            if (connection != node.inputConnections.end() && !connection->second.empty()) {
+            // A connected texture replaces the constant, including our default
+            // color. Only the UsdUVTexture scale multiplies it.
+            const auto image = [&](const char* input, std::string& texture, GfVec3f& color) {
+                const auto connection = node.inputConnections.find(TfToken(input));
+                if (connection == node.inputConnections.end() || connection->second.empty()) return;
                 const auto upstream = network.nodes.find(connection->second.front().upstreamNode);
-                if (upstream != network.nodes.end()) {
-                    const auto file = upstream->second.parameters.find(TfToken("file"));
-                    if (file != upstream->second.parameters.end() && file->second.IsHolding<SdfAssetPath>()) {
-                        const auto& asset = file->second.UncheckedGet<SdfAssetPath>();
-                        data.texture = asset.GetResolvedPath().empty() ? asset.GetAssetPath() : asset.GetResolvedPath();
-                    }
-                }
-            }
+                if (upstream == network.nodes.end()) return;
+                const auto file = upstream->second.parameters.find(TfToken("file"));
+                if (file == upstream->second.parameters.end() || !file->second.IsHolding<SdfAssetPath>()) return;
+                const auto& asset = file->second.UncheckedGet<SdfAssetPath>();
+                texture = asset.GetResolvedPath().empty() ? asset.GetAssetPath() : asset.GetResolvedPath();
+                const auto scale = upstream->second.parameters.find(TfToken("scale"));
+                const auto factor = scale == upstream->second.parameters.end() ? GfVec4f(1) : value(scale->second, GfVec4f(1));
+                color = GfVec3f(factor[0], factor[1], factor[2]);
+            };
+            image("diffuseColor", data.texture, data.color);
         }
         auto* state = static_cast<HdUEState*>(param);
         std::lock_guard lock(state->mutex);
