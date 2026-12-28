@@ -9,7 +9,7 @@ import time
 import traceback
 
 import hou
-from pxr import Gf, Sdf, Usd, UsdGeom, UsdRender
+from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdRender
 
 ROOT=Path(__file__).resolve().parents[3]
 sys.path.insert(0,str(ROOT/'scripts'))
@@ -148,12 +148,15 @@ class Host:
                                 if self.material_error:
                                     hou.ui.setStatusMessage('hdUE: material preparation is valid; rendering resumed.')
                                 self.material_error=None
+                                # Measure the interval from the end of a scan.
+                                self.last_materials=time.monotonic()
                             except (ValueError,OSError,hou.Error) as error:
                                 self.material_problem(str(error),state['session'])
                         options=(state['session'],node.evalParm('hdue_mode')=='pathtraced',node.evalParm('hdue_samples'),
                                  UsdGeom.GetStageMetersPerUnit(stage),UsdGeom.GetStageUpAxis(stage)=='Z',hou.frame()/hou.fps())
-                        if options!=self.last_options and self.api.options(*options[1:]):
-                            self.last_options=options; scene_viewer().curViewport().draw()
+                        values=control_values(node)
+                        if (options,values)!=self.last_options and self.api.settings(values) and self.api.options(*options[1:]):
+                            self.last_options=(options,values); scene_viewer().curViewport().draw()
             elif self.prepared_output.node is not None:
                 self.prepared_output.close()
             self.runtime.tick()
@@ -318,7 +321,59 @@ def configure_live_preparation(node):
     retry.setScriptCallbackLanguage(hou.scriptLanguage.Python); group.append(retry)
     node.setParmTemplateGroup(group)
 
-def settings_node(input_node,metadata=None):
+# Controls of the settings node: parameter, delegate setting, USD type, default
+# for new nodes, label, help, menu. A saved node without one keeps its look.
+CONTROLS=(
+    ('hdue_light_model','lightModel','String','karma','Light units','karmaはKarmaと同じ明るさ。hdUEは以前のhdUEで調整したシーン用。',(('karma','Karma'),('hdue','hdUE (legacy)'))),
+    ('hdue_warmup','warmupFrames','Int',16,'Lumen frames','1枚に重ねるLumenのフレーム数。増やすと揺れと粗さが減り、時間が延びる。書き出しは32〜64が目安。',(1,512)),
+    ('hdue_gather','finalGatherQuality','Float',1.,'Final gather quality','間接光の細かさ。まだらが出るときに2〜4へ上げる。',(.25,8)),
+    ('hdue_reflection','reflectionQuality','Float',1.,'Reflection quality','反射の細かさ。',(.25,4)),
+    ('hdue_scene_lighting','sceneLightingQuality','Float',1.,'Lumen scene lighting quality','間接光の元になる面の明るさの精度。',(.25,4)),
+    ('hdue_scene_detail','sceneDetail','Float',1.,'Lumen scene detail','小さな物まで間接光に含める度合い。',(.25,4)),
+    ('hdue_trace_distance','maxTraceDistance','Float',200.,'Trace distance (m)','間接光を探す距離。広い街並みでは伸ばす。',(1,2000)),
+    ('hdue_reflection_bounces','maxReflectionBounces','Int',1,'Reflection bounces','鏡どうしの映り込みの回数。',(1,8)),
+    ('hdue_path_bounces','pathTracingBounces','Int',0,'Path Tracer bounces','Path Tracerの跳ね返り回数。0は自動（8、屈折があれば16）。',(0,32)),
+    ('hdue_texture_max','textureMaxResolution','Int',0,'Max texture resolution','画像の長辺の上限。0は元の大きさ。VRAMが足りないときに下げる。',(0,8192)),
+    ('hdue_texture_mips','textureMipmaps','Bool',True,'Texture mipmaps','遠くの画像のちらつきを抑える。メモリは約1.33倍。',None),
+    ('hdue_alpha','transparentBackground','Bool',False,'Transparent background','物のある所だけアルファを1にする。半透明だけの所は0になる。',None),
+    ('hdue_light_groups','lightGroups','String','','Light groups','灯ごとの出力。例: key=/lights/sun;dome=/lights/dome 。C_key、C_dome、C_emissionが出る。',None),
+)
+
+def control_values(node):
+    # What nodes saved before a control existed always rendered with.
+    return tuple((setting,(bool(node.evalParm(name)) if kind=='Bool' else node.evalParm(name)) if node.parm(name) else 'hdue' if setting=='lightModel' else default)
+                 for name,setting,kind,default,*_ in CONTROLS)
+
+def _upstream_render(stage):
+    # Camera and size of the scene's own render settings, such as Karma's.
+    chosen=stage.GetMetadata('renderSettingsPrimPath') if stage.HasAuthoredMetadata('renderSettingsPrimPath') else ''
+    prims=[stage.GetPrimAtPath(chosen)] if chosen else []
+    prims+=[p for p in stage.Traverse() if p.IsA(UsdRender.Settings) and str(p.GetPath())!='/Render/hdUE']
+    for prim in prims:
+        if not prim or not prim.IsA(UsdRender.Settings): continue
+        settings=UsdRender.Settings(prim); cameras=settings.GetCameraRel().GetTargets()
+        return tuple(settings.GetResolutionAttr().Get()),str(cameras[0]) if cameras else ''
+    return (2048,1080),''   # USD's own default
+
+def add_controls(group,stage,light_model):
+    resolution,camera=_upstream_render(stage)
+    for name,setting,kind,default,label,help_,choice in CONTROLS:
+        if setting=='lightModel': default=light_model
+        if kind=='Bool': parm=hou.ToggleParmTemplate(name,label,default_value=default)
+        elif kind=='String':
+            parm=hou.StringParmTemplate(name,label,1,default_value=(default,),menu_items=tuple(c[0] for c in choice or ()),menu_labels=tuple(c[1] for c in choice or ()))
+        else:
+            maker=hou.IntParmTemplate if kind=='Int' else hou.FloatParmTemplate
+            parm=maker(name,label,1,default_value=(default,),min=choice[0],max=choice[1],min_is_strict=True)
+        parm.setHelp(help_); group.append(parm)
+    parm=hou.StringParmTemplate('hdue_picture','Output picture',1,default_value=('$HIP/render/$HIPNAME.$F4.exr',),string_type=hou.stringParmType.FileReference)
+    parm.setHelp('huskで書き出す画像。scripts/Render-Husk.ps1 -Settings /Render/hdUE で使う。'); group.append(parm)
+    parm=hou.StringParmTemplate('hdue_camera','Output camera',1,default_value=(camera,))
+    parm.setHelp('huskで使うカメラのパス。空なら最初に見つかったカメラ。'); group.append(parm)
+    parm=hou.IntParmTemplate('hdue_resolution','Output resolution',2,default_value=resolution,min=1)
+    parm.setHelp('書き出す大きさ。縦横比はビューポートのカメラ枠にも使われる。初期値は上流のRenderSettings。'); group.append(parm)
+
+def settings_node(input_node,metadata=None,light_model='karma'):
     from hdue_op_textures import prepare_stage
     prepare_stage(input_node.stage())
     if metadata is None:
@@ -342,6 +397,7 @@ def settings_node(input_node,metadata=None):
     retry.setScriptCallback('import hdue_houdini; hdue_houdini._host.live_substrate.retry()')
     retry.setScriptCallbackLanguage(hou.scriptLanguage.Python); group.append(retry)
     group.append(hou.StringParmTemplate('hdue_source_axis','Input up axis',1,default_value=(str(metadata['upaxis']).upper(),),menu_items=('Y','Z'),menu_labels=('Y','Z')))
+    add_controls(group,input_node.stage(),light_model)
     group.append(hou.FloatParmTemplate('hdue_source_units','Input meters per unit',1,default_value=(metadata['metersperunit'],),min=1e-9))
     node.setParmTemplateGroup(group)
     normalize=node.createNode('pythonscript','normalize_to_solaris')
@@ -374,19 +430,39 @@ def settings_node(input_node,metadata=None):
 def normalize(node):
     from scene_space import normalize_stage
     stage=node.editableStage()
-    # Hydra instancing is not implemented. Expand references only in this
-    # generated layer so subsets and shaders inside instances remain editable.
-    expand_references(stage)
+    expand_references(stage,_libraries(node.parent()))
     normalize_stage(stage,node.evalParm('hdue_source_axis'),node.evalParm('hdue_source_units'))
 
-def expand_references(stage):
+def _libraries(controls):
+    # Prepared materials replace bindings prim by prim, also inside references.
+    return any(controls.parm(n) and controls.evalParm(n) for n in ('hdue_materialx_library','hdue_substrate_library'))
+
+def _needs_edit(instance,known):
+    prototype=instance.GetPrototype()
+    if prototype not in known:
+        known[prototype]=False
+        for prim in Usd.PrimRange(prototype,Usd.TraverseInstanceProxies()):
+            names=prim.GetAuthoredPropertyNames()
+            if prim.IsA(UsdGeom.Camera) or any(name.startswith('hdue:') or name.startswith('primvars:hdue:') for name in names): known[prototype]=True; break
+            for name in names if prim.GetTypeName() in ('Shader','NodeGraph','Material') or prim.HasAPI(UsdLux.LightAPI) else ():
+                if not name.startswith('inputs:'): continue
+                value=prim.GetAttribute(name).Get(); value=value.path if isinstance(value,Sdf.AssetPath) else value
+                if isinstance(value,str) and value.startswith(('op:','opdef:')): known[prototype]=True; break
+            if known[prototype]: break
+    return known[prototype]
+
+def expand_references(stage,libraries=False):
     while True:
-        instances=[prim for prim in stage.Traverse() if prim.IsInstance()]
+        known={}
+        # Hydra draws instances. Expand, in this generated layer only, those
+        # which hold something that preparation has to edit.
+        instances=[prim for prim in stage.Traverse() if prim.IsInstance() and (libraries or _needs_edit(prim,known))]
         if not instances: break
         for prim in instances: prim.SetInstanceable(False)
 
 def prepare_viewport(node):
-    expand_references(node.editableStage())
+    controls=hou.node(node.parm('hdue_mode').expression().split('"')[1].rpartition('/')[0])
+    expand_references(node.editableStage(),controls is not None and _libraries(controls))
     cook(node)
 
 def cook(node):
@@ -447,12 +523,14 @@ def cook(node):
         xform.SetXformOpOrder([op]); op.Set(matrix)
         for package in catalog.get(asset,{}).get('unavailable_script_packages',[]):
             _report(f'{path}: unavailable source script package {package}; its actors were omitted by cook')
-    settings=UsdRender.Settings.Define(stage,'/Render/hdUE')
+    settings=UsdRender.Settings.Define(stage,'/Render/hdUE'); owner=node.parent()
     color=UsdRender.Var.Define(stage,'/Render/Vars/color')
     color.CreateDataTypeAttr('color4f'); color.CreateSourceNameAttr('color'); color.CreateSourceTypeAttr('raw')
+    color.GetPrim().CreateAttribute('driver:parameters:aov:name',Sdf.ValueTypeNames.String).Set('C')   # husk needs a name
     product=UsdRender.Product.Define(stage,'/Render/hdUE_product')
-    product.CreateProductNameAttr('hdUE'); product.CreateProductTypeAttr('raster')
-    product.CreateOrderedVarsRel().SetTargets([color.GetPath()])
+    product.CreateProductTypeAttr('raster')
+    if not product.GetProductNameAttr().Get():   # keep what a settings node upstream chose
+        product.CreateProductNameAttr('hdUE'); product.CreateOrderedVarsRel().SetTargets([color.GetPath()])
     settings.CreateProductsRel().SetTargets([product.GetPath()])
     for name,type_,value in (('renderMode',Sdf.ValueTypeNames.String,controls.evalParm('hdue_mode')),
                               ('samplesPerPixel',Sdf.ValueTypeNames.Int,controls.evalParm('hdue_samples')),
@@ -460,6 +538,20 @@ def cook(node):
                               ('autoViewerLight',Sdf.ValueTypeNames.Bool,True),
                               ('upAxis',Sdf.ValueTypeNames.String,str(UsdGeom.GetStageUpAxis(stage)))):
         settings.GetPrim().CreateAttribute('hdUE:'+name,type_,custom=True).Set(value)
+    # Read through the owner so saved bridges need no new channels.
+    for name,setting,kind,*_ in CONTROLS:
+        if owner.parm(name): settings.GetPrim().CreateAttribute('hdUE:'+setting,getattr(Sdf.ValueTypeNames,kind),custom=True).Set(owner.evalParm(name))
+    if owner.parm('hdue_picture'):
+        product.CreateProductNameAttr(owner.evalParm('hdue_picture')); settings.CreateResolutionAttr(Gf.Vec2i(*owner.evalParmTuple('hdue_resolution')))
+        camera=owner.evalParm('hdue_camera') or next((str(p.GetPath()) for p in stage.Traverse() if p.IsA(UsdGeom.Camera)),'')
+        if camera: settings.CreateCameraRel().SetTargets([camera])
+        targets=[color.GetPath()]
+        groups=[text.split('=')[0].strip() for text in owner.evalParm('hdue_light_groups').split(';') if '=' in text]
+        for name in ['depth']+['C_'+g for g in groups+['emission'] if groups]:
+            var=UsdRender.Var.Define(stage,'/Render/Vars/'+name); targets.append(var.GetPath())
+            var.CreateDataTypeAttr('float' if name=='depth' else 'color3f'); var.CreateSourceNameAttr(name); var.CreateSourceTypeAttr('raw')
+            var.GetPrim().CreateAttribute('driver:parameters:aov:name',Sdf.ValueTypeNames.String).Set(name)
+        product.CreateOrderedVarsRel().SetTargets(targets)
 
 def open_usd(path):
     stage=hou.node('/stage')
@@ -468,7 +560,8 @@ def open_usd(path):
     source.parm('filepath1').set(str(Path(path).resolve()))
     file_stage=Usd.Stage.Open(str(Path(path).resolve()),Usd.Stage.LoadNone)
     node=settings_node(source,{'metersperunit':UsdGeom.GetStageMetersPerUnit(file_stage),
-                               'upaxis':str(UsdGeom.GetStageUpAxis(file_stage)).lower()})
+                               'upaxis':str(UsdGeom.GetStageUpAxis(file_stage)).lower()},
+                       light_model=os.environ.get('HDUE_LIGHT_MODEL') or 'hdue')   # scenes tuned with this launcher
     node.setDisplayFlag(True); node.setCurrent(True,clear_all_selected=True)
     stage.layoutChildren()
     viewer=scene_viewer(); viewer.setPwd(stage)

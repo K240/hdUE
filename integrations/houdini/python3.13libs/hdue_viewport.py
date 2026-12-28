@@ -34,6 +34,7 @@ class Viewport:
         self.library=C.CDLL(str(Path(plugin).resolve()),winmode=0x1100)
         self.get=self.library.hdue_get_viewport_status; self.get.argtypes=[C.POINTER(Status)]; self.get.restype=Result
         self.set=self.library.hdue_set_viewport_options; self.set.argtypes=[C.POINTER(Options)]; self.set.restype=Result
+        self.set_setting=self.library.hdue_set_viewport_setting; self.set_setting.argtypes=[C.c_char_p,C.c_char_p]; self.set_setting.restype=Result
         self.set_materials=self.library.hdue_set_viewport_materials
         self.set_materials.argtypes=[C.POINTER(Materials)]; self.set_materials.restype=Result
         self.set_surfaces=getattr(self.library,'hdue_set_viewport_surfaces',None)
@@ -60,11 +61,34 @@ class Viewport:
         result['frame']={n:getattr(s.frame,n) for n,_ in Frame._fields_}
         return result
 
+    def report(self):
+        """Statistics of the current scene, and what is approximated in it."""
+        import json
+        function=getattr(self.library,'hdue_get_viewport_report',None)
+        if not function: raise RuntimeError('The renderer report requires the current delegate build.')
+        function.argtypes=[C.c_char_p,U64,C.POINTER(U64)]; function.restype=Result
+        size=U64(0)
+        for _ in range(3):
+            text=C.create_string_buffer(size.value) if size.value else None
+            code=function(text,size.value,C.byref(size))
+            if code==0: return json.loads(text.value.decode('utf-8','replace'))
+            if code==1: return None
+            if code!=HDUE_BUFFER_TOO_SMALL: break
+        self.runtime.check(code,'viewport report')
+
     def options(self,mode,samples,meters_per_unit,z_up,time_seconds):
         options=Options(C.sizeof(Options),mode,samples,1,1,z_up,meters_per_unit,time_seconds)
         code=self.set(C.byref(options))
         if code==1: return False
         self.runtime.check(code,'viewport options')
+        return True
+
+    def settings(self,values):
+        for name,value in values:
+            text=str(int(value)) if isinstance(value,bool) else str(value)
+            code=self.set_setting(name.encode(),text.encode('utf-8'))
+            if code==1: return False
+            self.runtime.check(code,'viewport setting '+name)
         return True
 
     def pixels(self,status,require_converged=True):
@@ -128,3 +152,4 @@ class Viewport:
         return pixels
 
 HDUE_STALE_FRAME=-7
+HDUE_BUFFER_TOO_SMALL=-6

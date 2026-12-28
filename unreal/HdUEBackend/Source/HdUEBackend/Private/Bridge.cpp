@@ -1,5 +1,6 @@
 #include "CoreMinimal.h"
 #if !WITH_EDITOR
+#include "hdue/view_api.h"
 #include "hdue/bridge.h"
 #include "hdue/lighting_api.h"
 #include "Lighting.h"
@@ -9,6 +10,7 @@
 #include "UELibraryAPI.h"
 #undef UELIBRARY_DLL_EXPORT
 #include "Scene.h"
+#include "Textures.h"
 #include "VirtualTextureResidency.h"
 #include "NativePicking.h"
 #include "hdue/material_api.h"
@@ -59,7 +61,7 @@ struct FReadbackJob {
     HdueRenderRequest Request{};
     double RequestedAt = 0;
     bool Preparing = false;
-    bool DepthEnabled = false;
+    bool DepthEnabled = false, CoverageAlpha = false;
     TAtomic<bool> DepthQueued{false};
     bool MegaLightsActive=false;
     FTextureRHIRef Environment;
@@ -83,6 +85,7 @@ struct FSession {
     HdueFrameInfo Frame{};
     TArray<float> Pixels;
     TArray<float> DepthPixels;
+    TArray<float> Coverage;     // render thread, summed over the draws of a request
     bool DepthEnabled = false;
     HdueResidencyOptions ResidencyOptions{sizeof(HdueResidencyOptions), 0, 120.0};
     TSharedPtr<FHdueVirtualTextureResidency, ESPMode::ThreadSafe> Residency;
@@ -133,6 +136,7 @@ struct FRuntime {
     TSharedPtr<FSession, ESPMode::ThreadSafe> Session;
 };
 FRuntime Runtime;
+HdueViewOptions ViewOptions{sizeof(HdueViewOptions), 0, 1, 1, 1, 1, 20000, 1, 0, 1};
 IRendererModule& Renderer() { return FModuleManager::GetModuleChecked<IRendererModule>(TEXT("Renderer")); }
 
 HdueResult Fail(HdueResult Code, const TCHAR* Message) {
@@ -320,7 +324,7 @@ HdueResult HDUE_CALL RequestRender(HdueSession Handle, const HdueRenderRequest* 
     if (IConsoleVariable* CVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.PathTracing.Denoiser"))) CVar->Set(0, ECVF_SetByCode);
     if (IConsoleVariable* CVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.PathTracing.FrameIndependentTemporalSeed"))) CVar->Set(0, ECVF_SetByCode);
     if (IConsoleVariable* CVar=IConsoleManager::Get().FindConsoleVariable(TEXT("r.PathTracing.VisibleLights")))
-        CVar->Set(Session->Scene->Lighting->BackgroundVisible()?2:0,ECVF_SetByCode);
+        CVar->Set(!ViewOptions.coverage_alpha && Session->Scene->Lighting->BackgroundVisible()?2:0,ECVF_SetByCode);
     return HDUE_OK;
 }
 
@@ -369,7 +373,15 @@ void Draw(const TSharedPtr<FSession, ESPMode::ThreadSafe>& Session) {
     View->FinalPostProcessSettings.DynamicGlobalIlluminationMethod = Request.lumen_enabled ? EDynamicGlobalIlluminationMethod::Lumen : EDynamicGlobalIlluminationMethod::None;
     View->FinalPostProcessSettings.ReflectionMethod = Request.lumen_enabled ? EReflectionMethod::Lumen : EReflectionMethod::None;
     View->FinalPostProcessSettings.PathTracingSamplesPerPixel = Request.samples_per_pixel;
-    View->FinalPostProcessSettings.PathTracingMaxBounces = Session->Scene->HasRefractiveMaterials() ? 16 : 8;
+    View->FinalPostProcessSettings.PathTracingMaxBounces = ViewOptions.path_tracing_bounces ? ViewOptions.path_tracing_bounces : Session->Scene->HasRefractiveMaterials() ? 16 : 8;
+    View->FinalPostProcessSettings.LumenFinalGatherQuality = ViewOptions.final_gather_quality;
+    View->FinalPostProcessSettings.LumenReflectionQuality = ViewOptions.reflection_quality;
+    View->FinalPostProcessSettings.LumenSceneLightingQuality = ViewOptions.scene_lighting_quality;
+    View->FinalPostProcessSettings.LumenSceneDetail = ViewOptions.scene_detail;
+    View->FinalPostProcessSettings.LumenMaxTraceDistance = ViewOptions.max_trace_distance_cm;
+    View->FinalPostProcessSettings.LumenSceneLightingUpdateSpeed = ViewOptions.lighting_update_speed;
+    View->FinalPostProcessSettings.LumenFinalGatherLightingUpdateSpeed = FMath::Min(ViewOptions.lighting_update_speed, 4.f);
+    View->FinalPostProcessSettings.LumenMaxReflectionBounces = ViewOptions.max_reflection_bounces;
     View->FinalPostProcessSettings.LumenFrontLayerTranslucencyReflections = true;
     View->EndFinalPostprocessSettings(Options);
     View->FinalPostProcessSettings.bMegaLights=!PathTracing;
@@ -383,8 +395,10 @@ void Draw(const TSharedPtr<FSession, ESPMode::ThreadSafe>& Session) {
     Job->Request = Request;
     Job->RequestedAt = Session->RequestedAt;
     Job->Preparing = Session->Preparing;
-    Job->DepthEnabled = Session->DepthEnabled;
-    if(!PathTracing && Session->Scene->Lighting->BackgroundVisible()) {
+    Job->CoverageAlpha = ViewOptions.coverage_alpha != 0;
+    Job->DepthEnabled = Session->DepthEnabled || Job->CoverageAlpha;
+    // A transparent background keeps the sky out of the colors as well as out of alpha.
+    if(!PathTracing && !Job->CoverageAlpha && Session->Scene->Lighting->BackgroundVisible()) {
         Job->Environment=Session->Scene->Lighting->EnvironmentTexture();
         Job->EnvironmentScale=Session->Scene->Lighting->EnvironmentScale();
     }
@@ -422,6 +436,11 @@ void PollReadback(const TSharedPtr<FSession, ESPMode::ThreadSafe>& Session) {
             TArray<float> DepthPixels;
             if(Job->DepthEnabled) DepthPixels.SetNumUninitialized(int64(Width)*Height);
             Pixels.SetNumUninitialized(int64(Width) * Height * 4);
+            const bool Coverage = Job->CoverageAlpha && DepthData;
+            if (Coverage && (Job->DrawIndex <= 1 || Session->Coverage.Num() != int64(Width) * Height + 1)) {
+                Session->Coverage.Reset(); Session->Coverage.SetNumZeroed(int64(Width) * Height + 1);
+            }
+            const float Draws = Coverage ? ++Session->Coverage[int64(Width) * Height] : 1;
             for (uint32 Y = 0; Y < Height; ++Y) {
                 for (uint32 X = 0; X < Width; ++X) {
                     const auto& P = Data[uint64(Y) * Pitch + X];
@@ -431,6 +450,7 @@ void PollReadback(const TSharedPtr<FSession, ESPMode::ThreadSafe>& Session) {
                     if(DepthData) {
                         const float Z=DepthData[uint64(Y)*DepthPitch+X];
                         DepthPixels[uint64(Y)*Width+X]=Z>0.f && FMath::IsFinite(Z) ? Request.near_clip_cm/Z : 0.f;
+                        if (Coverage) { float& Sum = Session->Coverage[uint64(Y) * Width + X]; Sum += Z > 0.f ? 1 : 0; Pixels[Index + 3] = Sum / Draws; }
                     }
                 }
             }
@@ -570,6 +590,42 @@ HdueResult HDUE_CALL UpsertLights(HdueSession Handle,const HdueLightBatch* Batch
     if(!Runtime.Session->Scene->Lighting->Apply(*Batch,Runtime.Error)) return HDUE_INVALID_ARGUMENT;
     Runtime.Session->HasRequest=false; ReleaseResidency(Runtime.Session); Runtime.World->SetShouldTick(true);
     return HDUE_OK;
+}
+HdueResult HDUE_CALL ApplyEmission(HdueSession Handle, const HdueEmissionBatch* Batch) {
+    if (CheckReady() != HDUE_OK) return CheckReady();
+    if (!ValidSession(Handle) || !Batch) return HDUE_INVALID_ARGUMENT;
+    FString Error;
+    const auto Code = Runtime.Session->Scene->ApplyEmission(*Batch, Error);
+    if (Code != HDUE_OK) return Fail(Code, *Error);
+    Runtime.Session->HasRequest = false;
+    ReleaseResidency(Runtime.Session);
+    Runtime.Error.Empty();
+    return HDUE_OK;
+}
+HdueResult HDUE_CALL DescribeGeometry(HdueSession Handle, const HdueGeometryBatch* Batch) {
+    if (CheckReady() != HDUE_OK) return CheckReady();
+    if (!ValidSession(Handle) || !Batch) return HDUE_INVALID_ARGUMENT;
+    return Runtime.Session->Scene->DescribeGeometry(*Batch, Runtime.Error);
+}
+HdueResult HDUE_CALL DescribeMaterials(HdueSession Handle, const HduePreviewBatch* Batch) {
+    if (CheckReady() != HDUE_OK) return CheckReady();
+    if (!ValidSession(Handle) || !Batch) return HDUE_INVALID_ARGUMENT;
+    return Runtime.Session->Scene->DescribeMaterials(*Batch, Runtime.Error);
+}
+HdueResult HDUE_CALL ConfigureTextures(const HdueTextureOptions* Options) {
+    if (CheckReady() != HDUE_OK) return CheckReady();
+    if (!Options || Options->struct_size != sizeof(*Options) || Options->reserved || Options->max_resolution > 16384 || Options->mipmaps > 1) return HDUE_INVALID_ARGUMENT;
+    HdUEConfigureTextures(*Options); return HDUE_OK;
+}
+HdueResult HDUE_CALL TextureStatus(HdueTextureStatus* Status) {
+    if (CheckReady() != HDUE_OK) return CheckReady();
+    if (!Status || Status->struct_size != sizeof(*Status)) return HDUE_INVALID_ARGUMENT;
+    HdUETextureStatus(*Status); return HDUE_OK;
+}
+HdueResult HDUE_CALL GeometryStatus(HdueSession Handle, HdueGeometryStatus* Status) {
+    if (CheckReady() != HDUE_OK) return CheckReady();
+    if (!ValidSession(Handle) || !Status || Status->struct_size != sizeof(*Status)) return HDUE_INVALID_ARGUMENT;
+    *Status = Runtime.Session->Scene->GeometryStatus(); return HDUE_OK;
 }
 HdueResult HDUE_CALL ApplySurface(HdueSession Handle, const HdueSurfaceBatch* Batch) {
     if (CheckReady() != HDUE_OK) return CheckReady();
@@ -749,6 +805,33 @@ extern "C" HDUE_EXPORT HdueResult HDUE_CALL hdue_get_lighting_api(uint32 Version
     if(!Api || Capacity<sizeof(*Api)) return HDUE_BUFFER_TOO_SMALL;
     if(Version!=HDUE_LIGHTING_ABI_VERSION) return HDUE_ABI_MISMATCH;
     *Api={sizeof(*Api),HDUE_LIGHTING_ABI_VERSION,UpsertLights,LightingStatus}; return HDUE_OK;
+}
+extern "C" HDUE_EXPORT HdueResult HDUE_CALL hdue_get_emission_api(uint32 Version, uint32 Capacity, HdueEmissionApi* Api) {
+    if (!Api || Capacity < sizeof(*Api)) return HDUE_BUFFER_TOO_SMALL;
+    if (Version != HDUE_EMISSION_ABI_VERSION) return HDUE_ABI_MISMATCH;
+    *Api = {sizeof(*Api), HDUE_EMISSION_ABI_VERSION, ApplyEmission}; return HDUE_OK;
+}
+extern "C" HDUE_EXPORT HdueResult HDUE_CALL hdue_get_geometry_api(uint32 Version, uint32 Capacity, HdueGeometryApi* Api) {
+    if (!Api || Capacity < sizeof(*Api)) return HDUE_BUFFER_TOO_SMALL;
+    if (Version != HDUE_GEOMETRY_ABI_VERSION) return HDUE_ABI_MISMATCH;
+    *Api = {sizeof(*Api), HDUE_GEOMETRY_ABI_VERSION, DescribeGeometry, GeometryStatus}; return HDUE_OK;
+}
+HdueResult HDUE_CALL ConfigureView(const HdueViewOptions* Options) {
+    if (CheckOwner() != HDUE_OK) return HDUE_WRONG_THREAD;
+    if (!Options || Options->struct_size != sizeof(*Options)) return HDUE_INVALID_ARGUMENT;
+    for (const float Value : {Options->final_gather_quality, Options->reflection_quality, Options->scene_lighting_quality, Options->scene_detail, Options->max_trace_distance_cm, Options->lighting_update_speed})
+        if (!FMath::IsFinite(Value) || Value <= 0) return HDUE_INVALID_ARGUMENT;
+    ViewOptions = *Options; return HDUE_OK;
+}
+extern "C" HDUE_EXPORT HdueResult HDUE_CALL hdue_get_view_api(uint32 Version, uint32 Capacity, HdueViewApi* Api) {
+    if (!Api || Capacity < sizeof(*Api)) return HDUE_BUFFER_TOO_SMALL;
+    if (Version != HDUE_VIEW_ABI_VERSION) return HDUE_ABI_MISMATCH;
+    *Api = {sizeof(*Api), HDUE_VIEW_ABI_VERSION, ConfigureView}; return HDUE_OK;
+}
+extern "C" HDUE_EXPORT HdueResult HDUE_CALL hdue_get_preview_api(uint32 Version, uint32 Capacity, HduePreviewApi* Api) {
+    if (!Api || Capacity < sizeof(*Api)) return HDUE_BUFFER_TOO_SMALL;
+    if (Version != HDUE_PREVIEW_ABI_VERSION) return HDUE_ABI_MISMATCH;
+    *Api = {sizeof(*Api), HDUE_PREVIEW_ABI_VERSION, DescribeMaterials, ConfigureTextures, TextureStatus}; return HDUE_OK;
 }
 extern "C" HDUE_EXPORT HdueResult HDUE_CALL hdue_get_surface_api(uint32 Version, uint32 Capacity, HdueSurfaceApi* Api) {
     if (!Api || Capacity < sizeof(*Api)) return HDUE_BUFFER_TOO_SMALL;

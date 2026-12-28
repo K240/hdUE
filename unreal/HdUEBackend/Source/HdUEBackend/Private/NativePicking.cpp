@@ -95,6 +95,8 @@ HdueResult FHdueScene::PickNative(const HdueNativeRay& Request, HdueNativeHit& H
         }
         auto* Static = Cast<UStaticMeshComponent>(Component);
         if (!Static || !Static->GetStaticMesh()) continue;
+        // Meshes built from USD points are picked by the delegate itself.
+        if (Static->GetStaticMesh()->GetOutermost() == GetTransientPackage()) continue;
         UStaticMesh* Source = Static->GetStaticMesh();
         auto& Geometry = NativePickGeometry.FindOrAdd(Source->GetPathName());
         if (!Geometry) Geometry = MakeShared<FNativePickGeometry>(Source);

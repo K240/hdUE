@@ -105,7 +105,7 @@ Generic Hydra translation supports meshes, cameras, materials, and distant, sphe
 
 Missing or zero normals are generated from area-weighted vertex adjacency before subset partitioning, so material boundaries share the same shading normals. Authored normals are retained. Author explicit face-varying normals or split vertices where hard edges are required; normal generation does not subdivide geometry or apply subdivision creases. The smoke fixture authors its box normals explicitly.
 
-Hydra instancing, curves, points, and volumes are not implemented. The Solaris settings subnet expands instanceable references in its own layer for editable mesh/material translation; point instancers remain unsupported.
+Point instancers and instanceable references become Unreal instances. Curves (linear, bezier, b-spline, Catmull-Rom) become tubes, or ribbons where they have normals; `primvars:hdue:curveSides` and `primvars:hdue:curveSegments` set their detail. Cubes, spheres, cylinders, cones, capsules, and planes are generated. Points and volumes are not implemented. The Solaris settings subnet expands, in its own layer, only those instanceable references which contain something it has to edit.
 
 Camera controls include orbit, pan, and dolly. Continuous updates are coalesced. Lumen retains its ViewState during camera motion; scene, material, time, resolution, and Path Tracer request changes reset accumulation.
 
@@ -117,9 +117,9 @@ Optional camera-following review lights are used when there are no active suppor
 
 `DomeLight.inputs:texture:file` accepts HDR/EXR and ordinary image files. Environment maps must have a 2:1 latitude-longitude layout (`latlong` or `automatic`). Linear HDR values are retained during conversion to the SkyLight cubemap; unusually bright maps are scaled before half-float storage and rescaled for lighting and background drawing. HDR sources are interpreted in linear Rec.709/sRGB primaries; OCIO conversion and other environment layouts are not implemented.
 
-The dome's full transform, color, intensity, exposure, color temperature, visibility, and deletion affect lighting, reflections, and the background in Lumen and Path Tracer. Mapping follows USD's local +Y pole and +Z longitude origin independently of the stage up axis. Multiple domes are summed into one environment. `domeResolution` selects the cubemap face size (default 512, power of two from 32 to 2048). Decoded files are cached by path, size, and modification time and rechecked on submitted light updates. File changes alone do not trigger a viewport refresh. Path Tracer waits for cubemap upload and SkyLight filtering before starting a new accumulation.
+The dome's full transform, color, intensity, exposure, color temperature, visibility, and deletion affect lighting, reflections, and the background in Lumen and Path Tracer. Mapping follows USD's local +Y pole and +Z longitude origin independently of the stage up axis. Multiple domes are summed into one environment. `inputs:hdue:visibleBackground = false` on every dome keeps the light and hides the background. `domeResolution` selects the cubemap face size (default 512, power of two from 32 to 2048). Decoded files are cached by path, size, and modification time and rechecked on submitted light updates. File changes alone do not trigger a viewport refresh. Path Tracer waits for cubemap upload and SkyLight filtering before starting a new accumulation.
 
-Local lights support temperature, exposure, normalization, shadows, diffuse/specular scales, source dimensions, and sphere-light cone angle/softness. RectLight also accepts image emission. DiskLight uses a masked rectangular source, and CylinderLight uses a capsule source; these are approximations. Area-light intensity is converted using projected source area in meters, with normalized intensity divided by source area. DistantLight retains the existing direct intensity-to-lux mapping. Arbitrary light linking, IES profiles, portals, and separate dome diffuse/specular scales are unsupported. Dome diffuse/specular must both be 1.
+Local lights support temperature, exposure, normalization, shadows, diffuse/specular scales, source dimensions, and sphere-light cone angle/softness. RectLight also accepts image emission. DiskLight uses a masked rectangular source, and CylinderLight uses a capsule source; these are approximations. Area-light intensity is converted using projected source area in meters, with normalized intensity divided by source area. DistantLight retains the existing direct intensity-to-lux mapping; its `angle` softens Lumen shadows through virtual shadow maps, which also shade translucent surfaces. Arbitrary light linking, IES profiles, portals, and separate dome diffuse/specular scales are unsupported. Dome diffuse/specular must both be 1.
 
 MegaLights is enabled by default for supported local lights in real-time rendering. Directional lights use the regular directional-light path. Path Tracer uses its own lighting implementation. The render statistics report both project enablement and whether MegaLights actually ran for the delivered frame; supported D3D12 hardware and ray tracing remain required.
 
@@ -158,6 +158,8 @@ New-Item -ItemType Directory -Force .local | Out-Null
 
 The update script places the current depth-capable DLL under a content-hash filename. `-SetDefault` records an ignored fallback profile. An explicit `-RuntimeConfig`, `HDUE_RUNTIME_CONFIG`, or the local `runtime_config` key takes priority over that fallback. Restart Houdini to change runtimes.
 
+Set `HDUE_EXTRA_ARGS` to append UE command-line switches when the host starts, for example `-dpcvars=r.PathTracing.MaxBounces=2`.
+
 The launcher registers `Unreal Engine (hdUE)` for its process without editing the user's Houdini environment file. It creates a source layer and an `hdUE_settings` subnet. Lumen is the default mode; Path Tracer defaults to 64 samples. Standard tumble, pan, and dolly controls are used. A secondary image window is optional.
 
 Output uses **Y-up and one unit per meter**. Normalization preserves prim paths, original transform interpolation, reset stacks, and camera optical dimensions. The subnet's source-axis and source-unit controls handle inputs whose metadata was lost during composition.
@@ -180,7 +182,21 @@ The deferred call runs on the UI owner thread. Selecting the renderer alone does
 
 When Reference or Edit LOPs are added after `hdUE_settings`, the host places an `hdUE_viewport_prepare` LOP after the displayed output. This final layer expands instanceable references and resolves embedded/COP images before material binding and Hydra translation. Transforms on the reference prim and its ancestors continue through the same layer. The artist's input layers and referenced files retain their original instancing and attributes. The generated LOP follows display-output changes and is removed when switching renderers or closing the host; connections through it are preserved.
 
-Color and real UE depth share a frame ID and generation. Solaris receives linear axial depth in stage units with `depthstyle: linear`. The current target is one active hdUE viewport with a centered perspective camera. Standard selection outlines, ID AOVs, precise native viewport picking, husk, and USD Render ROP integration are not implemented. Use the Scene Graph Tree for prim selection and editing.
+Color and real UE depth share a frame ID and generation. Solaris receives linear axial depth in stage units with `depthstyle: linear`. The current target is one active hdUE viewport with a centered perspective camera. Standard selection outlines, ID AOVs, precise native viewport picking, and USD Render ROP integration are not implemented. See below for husk. Use the Scene Graph Tree for prim selection and editing.
+
+### Settings and files
+
+[Rendering a Karma scene with hdUE](docs/karma-workflow.md) collects what to know about light units, materials, sequences, and what to leave to Karma.
+
+`hdue_houdini.settings_node()` takes camera and resolution from the render settings upstream, such as Karma's. Its **Light units** select `karma`, measured against Karma with `tests/light_match.py`, or `hdUE (legacy)`, the units of earlier versions. New nodes use Karma's; saved nodes, and files opened with `Launch-Houdini.ps1 -InputUsd` unless `-LightModel karma` is given, keep the earlier ones.
+
+`Render-Husk.ps1` writes pictures without a Houdini window, with Karma light units unless `-LightModel hdue` is given:
+
+```powershell
+.\scripts\Render-Husk.ps1 -InputUsd shot.usd -Settings /Render/rendersettings -Output 'out/shot.$F4.exr' -Frames 1,48
+```
+
+The delegate then runs Unreal itself (`HDUE_PROJECT`, `HDUE_BACKEND_DLL`). Before the first picture it draws `hdUE:settleFrames` (64) unseen frames, because Lumen gathers bounces across pictures; render each camera cut in its own call. `hdUE:transparentBackground` writes antialiased coverage of opaque geometry to alpha and leaves the environment out of the colors, so they are premultiplied. A render variable `C_<name>` holds one light group of `hdUE:lightGroups` (`key=/lights/sun;dome=/lights/dome`, or a light's name) and `C_emission` the light of materials; every group is another render and settles again in every picture. For a sequence it is much faster to run husk once per light with the other lights inactive and add the pictures; `Render-Husk.ps1` stops before a sequence with light groups unless `-AllowLightGroups` is given. `tests/light_groups.py` checks both.
 
 ### COP textures
 
@@ -200,7 +216,7 @@ Embedded `opdef:` images are also supported. Houdini extracts the original image
 
 ## MaterialX and Substrate
 
-The backend uses Substrate with Adaptive GBuffer, up to four closures and 128 bytes per pixel. Generic PBR materials use a Substrate Slab.
+The backend uses Substrate with Adaptive GBuffer, up to four closures and 128 bytes per pixel. Generic PBR materials use a Substrate Slab, including constant or textured `UsdPreviewSurface` emission.
 
 Prepared MaterialX rendering uses UE's editor-side Interchange importer to create native Substrate materials, followed by cook and staging. The runtime does not load USD or MaterialX importers. The usdview integration maps source materials to prepared native assets and applies supported public parameter edits.
 
@@ -257,17 +273,23 @@ Transform, visibility, deletion, and re-creation are supported. Level transforms
 
 `Prepare-ProjectAssets.ps1` accepts explicit private content inputs and a required map. Keep all input projects, catalogs, generated scenes, and runtime profiles local and ignored. Resolve missing classes/plugins before claiming complete reproduction. The catalog-driven scene generator has no private asset paths embedded in its defaults.
 
+## Sidedness
+
+Generic materials follow the mesh `doubleSided` attribute, which defaults to false in USD: back faces are culled unless it is set. Picking uses the same rule. Prepared MaterialX, Substrate Builder, and native materials keep their own culling.
+
 ## Opacity and glass
 
-Generic `displayOpacity` maps to Substrate coverage. Constant values and identical values across another domain are supported; varying values are reduced with a warning. Opaque and translucent parents are selected accordingly.
+Generic opacity (`displayOpacity` and `UsdPreviewSurface`) maps to Substrate coverage. Specular F0 is divided by coverage so that reflections keep their strength, approximating the default `transparent` opacity mode; `opacityMode = presence` is not distinguished. Constant values and identical values across another domain are supported; varying values are reduced with a warning. Opaque and translucent parents are selected accordingly. The project enables rect lights and shadowed local lights on translucent surfaces, which UE disables by default; existing content must be cooked again for this to take effect.
 
-Optical glass uses a local profile that selects meshes and supplies IOR, roughness, attenuation color/distance, thickness, and coverage. Optical properties are not inferred from display opacity. Real-time refraction uses a thickness approximation; Path Tracer follows geometry and absorption. Profiles and scene-specific generators stay local and ignored.
+Optical glass uses a local profile that selects meshes and supplies IOR, roughness, attenuation color/distance, thickness, coverage, and `F90`. Optical properties are not inferred from display opacity. `F90` is the reflectance at grazing angles; 1, the default, is physical. Real-time glass does not trace the view through the walls of a hollow object, so the edge of its inner wall can show as a colored outline; an `F90` of about 0.2 subdues it and leaves reflections that face the camera. Real-time refraction uses a thickness approximation; Path Tracer follows geometry and absorption. Profiles and scene-specific generators stay local and ignored.
+
+Translucent layers are sorted per pixel (`r.OIT.SortedPixels`, four layers, the rest merged), so that the inside of a hollow bottle does not cover the reflections on its outside. This is a project setting: existing content must be cooked again, including the engine's own materials. Lumen traces sharp reflections for the front layer only. Development builds log two handled engine checks about it at startup, which cost about 1.5 seconds once per process. `tests/glass_layers.py` compares the reflections with Path Tracer.
 
 ## ABI and lifetime
 
 The base ABI in `include/hdue/bridge.h` remains 96 bytes. It uses fixed-width POD fields, UTF-8 strings, opaque handles, and caller-owned buffers. UE, USD, STL objects, exceptions, and memory ownership do not cross the DLL boundary.
 
-Optional versioned extensions provide native assets, picking, material parameters, lighting/HDRI diagnostics, virtual-texture residency, depth, and viewport diagnostics. Calls validate versions, sizes, capacities, generations, and the owning thread. `include/hdue/lighting_api.h` adds batched light updates without changing the base ABI.
+Optional versioned extensions provide native assets, picking, material parameters, preview emission, lighting/HDRI diagnostics, virtual-texture residency, depth, and viewport diagnostics. Calls validate versions, sizes, capacities, generations, and the owning thread. `include/hdue/lighting_api.h` adds batched light updates without changing the base ABI.
 
 UE initializes once per process. Delegate destruction releases scene resources; process shutdown stops UE. GPU readbacks use fences. Completed images are returned without waiting synchronously for another Tick; stale generations are discarded. AOV maps pin immutable snapshots until Unmap. Color uses RGBA float and HDR output uses PFM. Shared GPU images remain a future optimization.
 

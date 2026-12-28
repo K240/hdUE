@@ -7,6 +7,7 @@ param(
     [string]$BuildDirectory='',
     [string]$MaterialXLibrary='',
     [string]$SubstrateLibrary='',
+    [ValidateSet("hdue","karma")][string]$LightModel="hdue",
     [ValidateSet('integration','viewport','optextures','materials','lighting','references','surfaces','substrate','substrate-textures','substrate-live')][string]$TestKind='integration',
     [switch]$Test
 )
@@ -34,7 +35,7 @@ New-Item -ItemType Directory -Force -Path $LogDirectory | Out-Null
 $DelegateBuild=if ($BuildDirectory) {[IO.Path]::GetFullPath($BuildDirectory)} else {Join-Path $TaskRoot 'build\houdini-22.0.466'}
 $Dll=Join-Path $DelegateBuild 'Release\hdUE_Houdini22.dll'
 if (-not (Test-Path -LiteralPath $Dll)) {throw 'Run Build-Houdini.ps1 first.'}
-$Names=@('HFS','PATH','PYTHONPATH','HOUDINI_PATH','PXR_PLUGINPATH_NAME','HOUDINI_USER_PREF_DIR','HOUDINI_NO_START_PAGE_SPLASH','HDUE_HOUDINI_ENABLE','HDUE_RUNTIME_CONFIG','HDUE_HOUDINI_INPUT','HDUE_HOUDINI_HIP','HDUE_HOUDINI_LOG_DIR','HDUE_HOUDINI_TEST','HDUE_HOUDINI_PLUGIN','HDUE_MATERIALX_LIBRARY','HDUE_SUBSTRATE_LIBRARY')
+$Names=@('HFS','PATH','PYTHONPATH','HOUDINI_PATH','PXR_PLUGINPATH_NAME','HOUDINI_USER_PREF_DIR','HOUDINI_NO_START_PAGE_SPLASH','HDUE_HOUDINI_ENABLE','HDUE_RUNTIME_CONFIG','HDUE_HOUDINI_INPUT','HDUE_HOUDINI_HIP','HDUE_HOUDINI_LOG_DIR','HDUE_HOUDINI_TEST','HDUE_HOUDINI_PLUGIN','HDUE_MATERIALX_LIBRARY','HDUE_SUBSTRATE_LIBRARY','HDUE_LIGHT_MODEL')
 $Previous=@{}; foreach ($Name in $Names) {$Previous[$Name]=[Environment]::GetEnvironmentVariable($Name,'Process')}
 try {
     $env:HFS=$HoudiniRoot
@@ -46,6 +47,7 @@ try {
     $env:HDUE_MATERIALX_LIBRARY=if ($MaterialXLibrary) {[IO.Path]::GetFullPath($MaterialXLibrary)} else {''}
     $env:HDUE_SUBSTRATE_LIBRARY=if ($SubstrateLibrary) {[IO.Path]::GetFullPath($SubstrateLibrary)} else {''}
     $env:HDUE_HOUDINI_ENABLE='1'
+    $env:HDUE_LIGHT_MODEL=$LightModel
     $env:HDUE_RUNTIME_CONFIG=[IO.Path]::GetFullPath($RuntimeConfig)
     $env:HDUE_HOUDINI_INPUT=if ($InputUsd) {[IO.Path]::GetFullPath($InputUsd)} else {''}
     $env:HDUE_HOUDINI_HIP=$HipFile

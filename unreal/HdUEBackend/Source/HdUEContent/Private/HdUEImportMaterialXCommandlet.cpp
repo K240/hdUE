@@ -164,7 +164,7 @@ int32 UHdUEImportMaterialXCommandlet::Main(const FString& Params) {
                 UE_LOG(LogTemp, Error, TEXT("MaterialX did not generate native Substrate: %s"), *Object->GetPathName()); return 4;
             }
             ++MaterialCount;
-            Material->bUsedWithNanite = true;
+            Material->bUsedWithNanite = true; Material->bUsedWithInstancedStaticMeshes = true;
             Entry->SetNumberField(TEXT("normal_scale_corrections"), CorrectNormalScale(Material));
             Material->PostEditChange();
             Entry->SetBoolField(TEXT("native_substrate"), true);

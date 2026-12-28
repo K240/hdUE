@@ -7,7 +7,7 @@ from pxr import Gf,UsdGeom,UsdShade
 
 GLASS_ASSET='/Game/HdUE/M_Glass.M_Glass'
 DEFAULTS={'IOR':1.5,'Roughness':.04,'AttenuationColor':[.95,.98,.95],
-          'AttenuationDistanceCm':1.,'SurfaceThicknessCm':.2,'Coverage':1.}
+          'AttenuationDistanceCm':1.,'SurfaceThicknessCm':.2,'Coverage':1.,'F90':1.}
 
 def validate_parameters(fields):
     if not isinstance(fields,dict) or set(fields)-set(DEFAULTS): raise ValueError('Unknown glass parameter')
@@ -17,7 +17,7 @@ def validate_parameters(fields):
         if key=='AttenuationColor' and (not isinstance(values,(list,tuple)) or len(values)!=3): raise ValueError('AttenuationColor requires three linear RGB values')
         if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) for v in values): raise ValueError(f'Glass {key} must be finite')
         if key=='IOR' and not 1<=values[0]<=2.5: raise ValueError('Glass IOR must be in [1, 2.5]')
-        if key in ('Roughness','Coverage') and not 0<=values[0]<=1: raise ValueError(f'{key} must be in [0, 1]')
+        if key in ('Roughness','Coverage','F90') and not 0<=values[0]<=1: raise ValueError(f'{key} must be in [0, 1]')
         if key=='AttenuationColor' and any(not 0<v<=1 for v in values): raise ValueError('AttenuationColor must be in (0, 1]')
         if key in ('AttenuationDistanceCm','SurfaceThicknessCm') and not 0<values[0]<=100000: raise ValueError(f'{key} must be positive centimeters')
         result[key]=list(map(float,values)) if key=='AttenuationColor' else float(values[0])

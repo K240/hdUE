@@ -10,6 +10,7 @@
 #include "pxr/imaging/hd/renderPassState.h"
 #include "pxr/imaging/hd/renderBuffer.h"
 #include "pxr/imaging/hd/camera.h"
+#include "pxr/imaging/hd/pluginRenderDelegateUniqueHandle.h"
 #include "pxr/imaging/hd/rendererPlugin.h"
 #include "pxr/imaging/hd/rendererPluginRegistry.h"
 #include "pxr/imaging/hd/tokens.h"
@@ -26,6 +27,7 @@
 #include "pxr/usdImaging/usdImaging/delegate.h"
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <thread>
@@ -172,11 +174,15 @@ std::vector<float> render(HdEngine& engine, HdRenderIndex* index, HdTaskSharedPt
         << ",\"mega_lights_project\":" << stat<bool>(stats,"megaLightsProject",false)
         << ",\"mega_lights_allowed\":" << stat<bool>(stats,"megaLightsAllowed",false)
         << ",\"mega_lights_active\":" << stat<bool>(stats,"megaLightsActive",false)
+        << ",\"sync_ms\":" << stat<double>(stats,"timeSyncMs",0) << ",\"convert_ms\":" << stat<double>(stats,"timeConvertMs",0)
+        << ",\"apply_ms\":" << stat<double>(stats,"timeApplyMs",0) << ",\"wait_ms\":" << stat<double>(stats,"timeWaitMs",0)
+        << ",\"render_ms\":" << stat<double>(stats,"requestToFrameMs",0)
         << ",\"first_frame_ms\":" << firstFrameMs << ",\"gpu_local_memory_bytes\":";
     const auto gpuMemory = hdue::gpu_memory_bytes();
     if (gpuMemory) metrics << *gpuMemory; else metrics << "null";
     metrics << "}";
     metrics.flush();
+    std::ofstream(options.output / "diagnostics.json", std::ios::binary) << stat<std::string>(stats, "diagnostics", "{}");
     std::cout << label << ": " << elapsed << " s, samples=" << samples << '\n';
     return pixels;
 }
@@ -190,7 +196,6 @@ void cycle(HdRendererPlugin* plugin, const Options& options, uint32_t cycleIndex
     const auto stage = UsdStage::Open(utf8(options.input));
     check(bool(stage), "Cannot open USD stage");
     stage->SetEditTarget(stage->GetSessionLayer());
-    for (const auto& prim : stage->Traverse()) check(!prim.IsA<UsdGeomPointInstancer>(), "Point instancing is outside this initial delegate");
     check(stage->GetPrimAtPath(SdfPath(options.camera)).IsA<UsdGeomCamera>(), "A perspective USD camera is required");
     HdRenderSettingsMap settings;
     const auto prepared=readRendererSettings(options.rendererSettings);
@@ -203,10 +208,10 @@ void cycle(HdRendererPlugin* plugin, const Options& options, uint32_t cycleIndex
     settings[TfToken("nativeMeshAssets")] = VtValue(options.meshes);
     if (!options.materials.empty()) settings[TfToken("nativeMaterialAssets")] = VtValue(options.materials);
     settings[TfToken("timeSeconds")] = VtValue(options.time / stage->GetTimeCodesPerSecond());
-    auto* raw = plugin->CreateRenderDelegate(settings);
+    // CreateDelegate also names the renderer, which selects its scene indices.
+    auto delegate = plugin->CreateDelegate(settings);
+    auto* raw = delegate.Get();
     check(raw != nullptr, "Cannot create hdUE delegate");
-    const auto destroy = [plugin](HdRenderDelegate* p) { plugin->DeleteRenderDelegate(p); };
-    std::unique_ptr<HdRenderDelegate, decltype(destroy)> delegate(raw, destroy);
     std::unique_ptr<HdRenderIndex> index(HdRenderIndex::New(raw, {}));
     check(bool(index), "Cannot create Hydra render index");
     {
@@ -358,7 +363,7 @@ void cycle(HdRendererPlugin* plugin, const Options& options, uint32_t cycleIndex
         tasks.clear(); task.reset(); pass.reset(); state.reset();
     }
     index.reset();
-    delegate.reset(); // Session is destroyed; process-owned UE continues ticking.
+    delegate = nullptr; // Session is destroyed; process-owned UE continues ticking.
     backend->require(backend->api().tick(), "tick after delegate destruction");
 }
 }
@@ -376,6 +381,8 @@ int wmain(int argc, wchar_t** argv) {
         const auto project = utf8(options.project);
         HdueInitDesc init{}; init.struct_size = sizeof(init); init.instance_handle = reinterpret_cast<uint64_t>(instance);
         init.window_handle = reinterpret_cast<uint64_t>(window); init.project_path = project.c_str(); init.map_path = "/Game/HdUETest";
+        // Extra UE command-line switches, as in scripts/hdue_runtime.py.
+        const char* extra = std::getenv("HDUE_EXTRA_ARGS"); init.extra_arguments = extra;
         const auto start = Clock::now(); runtime.initialize(init);
         const double initMs = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         PlugRegistry::GetInstance().RegisterPlugins(utf8(options.plugins));

@@ -31,7 +31,7 @@ int main() {
             try {HdUEExpandWetMask(invalid,HdInterpolationVertex,10,topology,triangles,params,util);} catch(const std::invalid_argument&) {rejected=true;}
             require(rejected);
         }
-        HdUEMeshData mesh; mesh.id="/Mesh"; mesh.scenePath="/Source/Mesh"; mesh.material="/Looks/Default";
+        HdUEMeshData mesh; mesh.id="/Mesh"; mesh.scenePath="/Source/Mesh"; mesh.material="/Looks/Default"; mesh.doubleSided=true;
         for (const auto& triangle:triangles) for (int corner:{0,1,2}) {
             const int vertex=triangle[corner];
             mesh.points.emplace_back(float(vertex),1,2); mesh.normals.emplace_back(0,1,0);
@@ -42,6 +42,7 @@ int main() {
         require(parts.size()==2 && parts[0].points.size()==6 && parts[1].points.size()==6);
         require(parts[0].material==mesh.material && parts[1].material=="/Looks/Red");
         require(parts[1].id=="/Mesh/Quad" && parts[1].scenePath==mesh.scenePath);
+        require(parts[0].doubleSided && parts[1].doubleSided);
         for (const auto& part:parts) for(size_t i=0;i<part.points.size();++i)
             require(part.points[i][0]==part.uv[i][0] && part.normals[i]==GfVec3f(0,1,0) && std::abs(part.masks.at("wetness")[i]-part.points[i][0]/10.f)<1e-6f);
         subset.indices={0,1,2}; topology.SetGeomSubsets({subset});

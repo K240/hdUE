@@ -23,6 +23,33 @@ Backend::Backend(const std::filesystem::path& dll) {
             candidate.struct_size == sizeof(candidate) && candidate.abi_version == HDUE_SURFACE_ABI_VERSION &&
             candidate.apply && candidate.get_status) surfaceApi_ = candidate;
     }
+    const auto emission = reinterpret_cast<HdueGetEmissionApiFn>(GetProcAddress(static_cast<HMODULE>(module_), "hdue_get_emission_api"));
+    if (emission) {
+        HdueEmissionApi candidate{};
+        if (emission(HDUE_EMISSION_ABI_VERSION, sizeof(candidate), &candidate) == HDUE_OK &&
+            candidate.struct_size == sizeof(candidate) && candidate.abi_version == HDUE_EMISSION_ABI_VERSION &&
+            candidate.apply) emissionApi_ = candidate;
+    }
+    const auto preview = reinterpret_cast<HdueGetPreviewApiFn>(GetProcAddress(static_cast<HMODULE>(module_), "hdue_get_preview_api"));
+    if (preview) {
+        HduePreviewApi candidate{};
+        if (preview(HDUE_PREVIEW_ABI_VERSION, sizeof(candidate), &candidate) == HDUE_OK &&
+            candidate.struct_size == sizeof(candidate) && candidate.abi_version == HDUE_PREVIEW_ABI_VERSION &&
+            candidate.describe && candidate.configure_textures && candidate.get_texture_status) previewApi_ = candidate;
+    }
+    const auto view = reinterpret_cast<HdueGetViewApiFn>(GetProcAddress(static_cast<HMODULE>(module_), "hdue_get_view_api"));
+    if (view) {
+        HdueViewApi candidate{};
+        if (view(HDUE_VIEW_ABI_VERSION, sizeof(candidate), &candidate) == HDUE_OK &&
+            candidate.struct_size == sizeof(candidate) && candidate.abi_version == HDUE_VIEW_ABI_VERSION && candidate.configure) viewApi_ = candidate;
+    }
+    const auto geometry = reinterpret_cast<HdueGetGeometryApiFn>(GetProcAddress(static_cast<HMODULE>(module_), "hdue_get_geometry_api"));
+    if (geometry) {
+        HdueGeometryApi candidate{};
+        if (geometry(HDUE_GEOMETRY_ABI_VERSION, sizeof(candidate), &candidate) == HDUE_OK &&
+            candidate.struct_size == sizeof(candidate) && candidate.abi_version == HDUE_GEOMETRY_ABI_VERSION &&
+            candidate.describe && candidate.get_status) geometryApi_ = candidate;
+    }
     const auto lighting=reinterpret_cast<HdueGetLightingApiFn>(GetProcAddress(static_cast<HMODULE>(module_),"hdue_get_lighting_api"));
     if(lighting) {
         HdueLightingApi candidate{};

@@ -29,11 +29,17 @@ Coverage includes structure sizes, immutable AOV publication, repeated Map/Unmap
 
 `Test-Hydra.ps1 -InputUsd samples/lighting/lighting.usda -LightingTest -Mode both` exercises the owned HDR environment and 30-light fixture. Two delegate cycles produced 20 finite HDR images, including environment exposure, rotation, tint, visibility, restoration, deletion, rect dimensions, temperature, and normalization changes. Render-thread diagnostics confirmed active MegaLights for real-time frames and its absence in Path Tracer. All Path Tracer captures reached 64 samples after environment preparation. The native and generic Hydra smoke regression also passed, with normalized HDR RGB RMSE of 0.0849% for this run.
 
+`samples/preview_surface/preview_surface.usda` covers generic `UsdPreviewSurface` behavior in both modes: a translucent card lit by a RectLight, an untinted diffuse texture, constant and textured emission, and `doubleSided`. Render it with `Test-Hydra.ps1 -InputUsd samples/preview_surface/preview_surface.usda -Mode both -Cycles 1 -Width 960 -Height 320 -OutputDirectory out/preview-surface`, then run `uv run python tests/preview_surface_render.py out/preview-surface`. `scripts/generate_preview_surface_sample.py` generates the scene.
+
 The lighting extension has fixed C layout assertions and rejects invalid descriptors. The Solaris `lighting` test kind verifies real compositor output, HDR range, readiness, Y-up/meters, thread/session/size rejection, environment edits, and 64-sample Path Tracer recovery. `tests/houdini_embedded_materials.py` also extracts a repository-owned HDRI from a temporary HDA and resolves a composed DomeLight without editing the source.
 
 The Solaris lighting run produced five converged renderer states and two compositor captures, then shut UE down normally. A separate native MaterialX/GeomSubset regression also passed with the updated runtime. An EXR converted from the owned RGBE fixture retained identical decoded source pixels and rendered in both modes. Its 64-sample environment-only background comparison was below 1% relative RMSE; geometry includes independent Monte Carlo noise and is not asserted pixel-identical between the two runs.
 
 `Verify.ps1` combines these checks with native-versus-Hydra HDR comparison. The historical synthetic comparison achieved normalized RGB RMSE of 0.0778%, below the 1% threshold. This is a fixture-specific result, not a general equivalence guarantee.
+
+`tests/preview_maps_render.py`, `tests/instancing_render.py`, `tests/shapes_scene.py`, `tests/light_match.py`, and `tests/light_groups.py` generate and check small scenes for textures, instances, curves and shapes, Karma light units, and light groups with alpha; each file starts with its commands. With Karma light units, twelve kinds of light came within 0.94 to 1.00 of Karma. `tests/houdini_settings.py` checks the settings node in hython.
+
+Real-time pictures taken right after a scene change depend on how far Lumen has gathered indirect light: repeated viewport captures of one interior varied by up to 3.5 percent in brightness. husk settles first; the same frame from two sequences then agreed within 0.3 percent.
 
 ## usdview
 

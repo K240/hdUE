@@ -84,7 +84,7 @@ with tempfile.TemporaryDirectory(prefix='hdue-embedded-test-') as directory:
     attr.Set(Sdf.AssetPath(resolved['path']))
     attr.SetCustomDataByKey('hdueOpTexture',{'uri':uri,'resolved':resolved['path']})
     calls=[]
-    api=SimpleNamespace(materials=lambda session,assets,overrides:calls.append((session,assets,overrides)) or True)
+    api=SimpleNamespace(materials=lambda session,assets,overrides:calls.append((session,assets,overrides)) or True,surfaces=lambda *_,**__:True)
     bridge=PreparedMaterials()
     assert bridge.sync(composed,Usd.TimeCode.Default(),str(file),1,api)
     assert calls[-1][1]=={'/Referenced/Looks/Paint':'/Game/HdUE/Test.Test'}

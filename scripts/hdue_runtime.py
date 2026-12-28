@@ -1,6 +1,7 @@
 """Main-thread UELibrary owner for Python hosts. ABI: include/hdue/bridge.h."""
 import ctypes as C
 from ctypes import wintypes as W
+import os
 from pathlib import Path
 import threading
 
@@ -100,6 +101,8 @@ class Runtime:
         if not self.window:
             raise C.WinError(C.get_last_error())
         arguments = "-UTF8Output" + (f' -abslog="{Path(log).resolve()}"' if log else "")
+        # Extra UE command-line switches, for example -dpcvars=r.Name=1,r.Other=0
+        arguments += " " + os.environ.get("HDUE_EXTRA_ARGS", "")
         project_bytes = str(Path(project).resolve()).encode("utf-8")
         desc = InitDesc(C.sizeof(InitDesc), 0, instance, self.window, project_bytes,
                         b"/Game/HdUETest", arguments.encode("utf-8"))
