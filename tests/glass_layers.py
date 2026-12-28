@@ -6,6 +6,10 @@ A bottle has four translucent layers along a ray. Without per-pixel sorting
 python tests/glass_layers.py scene out/glass
 hdue_usd_render ... --input out/glass/glass.usda --renderer-settings out/glass/settings.json --mode both --width 480 --height 480 --time 0 --output out/glass/render
 python tests/glass_layers.py check out/glass/render
+
+F90 dims the outline of the walls and keeps the highlight. Render again with
+out/glass/settings_f90.json, --mode realtime and --output out/glass/f90, then
+python tests/glass_layers.py edge out/glass
 """
 import json
 import math
@@ -82,8 +86,9 @@ def DomeLight "Sky" {{
 }}
 ''')
     glass = dict(IOR=1.508, Roughness=.126, AttenuationColor=[.53, .19, .06], AttenuationDistanceCm=.06, SurfaceThicknessCm=.3, Coverage=1.0)
-    (folder / "settings.json").write_text(json.dumps(dict(version=1, settings=dict(
-        nativeMaterialAssets={"/Glass": "/Game/HdUE/M_Glass.M_Glass"}, nativeMaterialParameters={"/Glass": glass})), indent=1))
+    for name, extra in (("settings", {}), ("settings_f90", dict(F90=.2))):
+        (folder / f"{name}.json").write_text(json.dumps(dict(version=1, settings=dict(
+            nativeMaterialAssets={"/Glass": "/Game/HdUE/M_Glass.M_Glass"}, nativeMaterialParameters={"/Glass": {**glass, **extra}})), indent=1))
 
 
 def load(path):
@@ -107,5 +112,17 @@ def check(folder):
     print("PASS glass layers")
 
 
+def edge(folder):
+    width, height, physical = load(folder / "render" / "cycle-0-realtime.pfm")
+    _, _, subdued = load(folder / "f90" / "cycle-0-realtime.pfm")
+    peaks = [sorted(light)[-len(light) // 1000] for light in (physical, subdued)]
+    dimmed = sum(a - b > .002 and a > 1.3 * b for a, b in zip(physical, subdued))
+    brightened = sum(b - a > .002 and b > 1.3 * a for a, b in zip(physical, subdued))
+    print(f"highlight {peaks[0]:.3f} -> {peaks[1]:.3f}, pixels dimmed {dimmed}, brightened {brightened}")
+    assert peaks[1] > .9 * peaks[0], "F90 dims the highlight that faces the camera"
+    assert dimmed > 500 and brightened < dimmed / 50, "F90 does not subdue the edges"
+    print("PASS glass edges")
+
+
 if __name__ == "__main__":
-    dict(scene=scene, check=check)[sys.argv[1]](Path(sys.argv[2]))
+    dict(scene=scene, check=check, edge=edge)[sys.argv[1]](Path(sys.argv[2]))

@@ -209,7 +209,7 @@ UMaterial* CreateGlass() {
     auto* Material = LoadObject<UMaterial>(nullptr, TEXT("/Game/HdUE/M_Glass.M_Glass"), nullptr, LOAD_NoWarn);
     if (Material && Material->HasSubstrateFrontMaterialConnected()) {
         for (const auto& Expression : Material->GetExpressionCollection().Expressions)
-            if (Cast<UMaterialExpressionPathTracingQualitySwitch>(Expression)) return Material;
+            if (const auto* Parameter = Cast<UMaterialExpressionScalarParameter>(Expression); Parameter && Parameter->ParameterName == TEXT("F90")) return Material;
     }
     if (!Material) Material = NewObject<UMaterial>(Package, TEXT("M_Glass"), RF_Public | RF_Standalone);
     Material->PreEditChange(nullptr);
@@ -225,6 +225,9 @@ UMaterial* CreateGlass() {
     auto* Distance = Scalar(TEXT("AttenuationDistanceCm"), 1.f);
     auto* Thickness = Scalar(TEXT("SurfaceThicknessCm"), .2f);
     auto* Coverage = Scalar(TEXT("Coverage"), 1.f);
+    // Reflectance at grazing angles; 1 is physical. Lower it where the walls of
+    // a hollow object, which are shaded without refraction, outline it.
+    auto* F90 = Scalar(TEXT("F90"), 1.f);
     auto* Color = NewObject<UMaterialExpressionVectorParameter>(Material);
     Color->ParameterName = TEXT("AttenuationColor"); Color->DefaultValue = FLinearColor(.95f, .98f, .95f);
     auto* MFP = NewObject<UMaterialExpressionSubstrateTransmittanceToMFP>(Material);
@@ -253,7 +256,7 @@ UMaterial* CreateGlass() {
     auto* Slab = NewObject<UMaterialExpressionSubstrateSlabBSDF>(Material);
     Slab->DiffuseAlbedo.Connect(0, Black);
     Slab->SubSurfaceType = MSS_SimpleVolume;
-    Slab->F0.Connect(0, F0); Slab->Roughness.Connect(0, Roughness);
+    Slab->F0.Connect(0, F0); Slab->F90.Connect(0, F90); Slab->Roughness.Connect(0, Roughness);
     Slab->SSSMFP.Connect(0, SelectedMFP);
     auto* Weight = NewObject<UMaterialExpressionSubstrateWeight>(Material);
     Weight->A.Connect(0, Slab); Weight->Weight.Connect(0, Coverage);
