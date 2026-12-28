@@ -283,6 +283,8 @@ Generic opacity (`displayOpacity` and `UsdPreviewSurface`) maps to Substrate cov
 
 Optical glass uses a local profile that selects meshes and supplies IOR, roughness, attenuation color/distance, thickness, and coverage. Optical properties are not inferred from display opacity. Real-time refraction uses a thickness approximation; Path Tracer follows geometry and absorption. Profiles and scene-specific generators stay local and ignored.
 
+Translucent layers are sorted per pixel (`r.OIT.SortedPixels`, four layers, the rest merged), so that the inside of a hollow bottle does not cover the reflections on its outside. This is a project setting: existing content must be cooked again, including the engine's own materials. Lumen traces sharp reflections for the front layer only. Development builds log two handled engine checks about it at startup, which cost about 1.5 seconds once per process. `tests/glass_layers.py` compares the reflections with Path Tracer.
+
 ## ABI and lifetime
 
 The base ABI in `include/hdue/bridge.h` remains 96 bytes. It uses fixed-width POD fields, UTF-8 strings, opaque handles, and caller-owned buffers. UE, USD, STL objects, exceptions, and memory ownership do not cross the DLL boundary.
